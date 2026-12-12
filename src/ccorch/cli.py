@@ -10,6 +10,7 @@ from typing import Sequence
 from . import __version__
 from .agent import ClaudeAgent
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
+from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
 from .proc import CommandRunner, SubprocessRunner
 from .state import StateError, StateStore, TaskStatus
@@ -105,6 +106,7 @@ def build_orchestrator(
         state=StateStore(state_path(root, config)),
         agent=ClaudeAgent(config.agent, runner),
         worktrees=WorktreeManager(root, config.git, runner),
+        github=GitHubClient(config.github, runner, cwd=root) if config.github.enabled else None,
     )
 
 
@@ -186,6 +188,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except StateError as exc:
         print(f"state error: {exc}", file=sys.stderr)
+        return 2
+    except GitHubError as exc:
+        print(f"github error: {exc}", file=sys.stderr)
         return 2
 
 
