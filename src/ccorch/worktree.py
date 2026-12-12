@@ -92,7 +92,8 @@ class WorktreeManager:
 
         A new task branch starts from the base branch with `merge_branches` (the branches of the
         tasks it depends on) merged in. An existing task branch is checked out as it is, so work
-        from an earlier attempt is never thrown away.
+        from an earlier attempt is never thrown away. If only the remote has the task branch (for
+        example after the local branch was deleted), the branch is restored from the remote.
         """
         path = self.path_for(task_id)
         branch = self.branch_for(task_id)
@@ -105,8 +106,13 @@ class WorktreeManager:
                 )
             self._git(["worktree", "prune"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            if self._ref_exists(f"refs/heads/{branch}"):
-                self._git(["worktree", "add", str(path), branch])
+            local = self._ref_exists(f"refs/heads/{branch}")
+            remote_ref = None if local else self._fetch_remote_branch(branch)
+            if local or remote_ref:
+                if local:
+                    self._git(["worktree", "add", str(path), branch])
+                else:
+                    self._git(["worktree", "add", "--track", "-b", branch, str(path), remote_ref])
                 if not self._ref_exists(self._start_ref(task_id)):
                     base = self._git(["merge-base", self.config.base_branch, branch]).stdout.strip()
                     self._git(["update-ref", self._start_ref(task_id), base])
@@ -122,6 +128,17 @@ class WorktreeManager:
             start = self._git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
             self._git(["update-ref", self._start_ref(task_id), start])
             return path
+
+    def _fetch_remote_branch(self, branch: str) -> str | None:
+        """Fetch the task branch from the remote if it has one; return its remote-tracking ref."""
+        remote = self.config.remote
+        if not self._git(["remote", "get-url", remote], check=False).ok:
+            return None  # no remote configured: nothing to restore from
+        tracking = f"refs/remotes/{remote}/{branch}"
+        fetched = self._git(
+            ["fetch", "--quiet", "--no-tags", remote, f"+refs/heads/{branch}:{tracking}"], check=False
+        )
+        return tracking if fetched.ok and self._ref_exists(tracking) else None
 
     def _discard(self, task_id: str) -> None:
         """Remove a half-created worktree together with its branch and start ref."""

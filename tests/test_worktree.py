@@ -118,3 +118,36 @@ def test_ensure_ignored_entries(repo):
 
 def test_remove_is_a_no_op_when_missing(manager):
     manager.remove("never-created")
+
+
+def test_branch_deleted_locally_is_restored_from_the_remote(manager, repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    path = manager.create("t")
+    commit_file(manager, path, "work.txt", "pushed work\n")
+    manager.push(path, "t")
+    pushed = manager.head(path)
+
+    manager.remove("t")
+    git(repo, "branch", "-D", "ccorch/t")
+    git(repo, "update-ref", "-d", "refs/ccorch/start/t")
+
+    restored = manager.create("t")
+    assert manager.head(restored) == pushed
+    assert (restored / "work.txt").read_text() == "pushed work\n"
+    assert manager.commits_ahead(restored) == 1
+    # pushing again is a plain fast-forward of the same branch
+    commit_file(manager, restored, "more.txt")
+    manager.push(restored, "t")
+    assert git(bare, "rev-parse", "ccorch/t").strip() == manager.head(restored)
+
+
+def test_new_branch_when_the_remote_does_not_have_it(manager, repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    path = manager.create("fresh")
+    assert manager.commits_ahead(path) == 0
