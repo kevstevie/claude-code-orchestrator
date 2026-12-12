@@ -1,3 +1,5 @@
+import pytest
+
 from ccorch import __version__
 from ccorch.cli import main
 
@@ -18,8 +20,14 @@ def test_check_config_reports_errors(tmp_path, capsys):
 
 
 def test_version(capsys):
-    try:
+    with pytest.raises(SystemExit) as exc:
         main(["--version"])
-    except SystemExit as exc:
-        assert exc.code == 0
+    assert exc.value.code == 0
     assert __version__ in capsys.readouterr().out
+
+
+def test_init_creates_parent_directories_and_check_config_succeeds(tmp_path, capsys):
+    path = tmp_path / "conf" / "nested" / "orch.toml"
+    assert main(["-c", str(path), "init"]) == 0
+    assert main(["-c", str(path), "check-config"]) == 0
+    assert "max_parallel=2" in capsys.readouterr().out

@@ -9,6 +9,9 @@ from typing import Any, get_type_hints
 
 DEFAULT_CONFIG_NAME = "orchestrator.toml"
 
+# Choices accepted by `claude --permission-mode`.
+PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "default", "dontAsk", "manual", "plan")
+
 
 class ConfigError(ValueError):
     pass
@@ -18,15 +21,26 @@ class ConfigError(ValueError):
 class AgentConfig:
     """How to invoke Claude Code headlessly (`claude -p`)."""
 
-    command: list[str] = field(default_factory=lambda: ["claude"])
+    command: tuple[str, ...] = ("claude",)
     model: str | None = None
     permission_mode: str = "acceptEdits"
-    allowed_tools: list[str] = field(
-        default_factory=lambda: ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
-    )
+    allowed_tools: tuple[str, ...] = ("Read", "Edit", "Write", "Glob", "Grep", "Bash")
     max_budget_usd: float | None = None
     timeout_seconds: int = 1800
-    extra_args: list[str] = field(default_factory=list)
+    extra_args: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not self.command:
+            raise ConfigError("agent.command must not be empty")
+        if self.permission_mode not in PERMISSION_MODES:
+            raise ConfigError(
+                f"agent.permission_mode must be one of {', '.join(PERMISSION_MODES)} "
+                f"(got {self.permission_mode!r})"
+            )
+        if self.timeout_seconds <= 0:
+            raise ConfigError("agent.timeout_seconds must be > 0")
+        if self.max_budget_usd is not None and self.max_budget_usd <= 0:
+            raise ConfigError("agent.max_budget_usd must be > 0 when set")
 
 
 @dataclass(frozen=True)
@@ -41,7 +55,7 @@ class GitConfig:
 class GitHubConfig:
     enabled: bool = False
     repo: str | None = None
-    labels: list[str] = field(default_factory=lambda: ["ccorch"])
+    labels: tuple[str, ...] = ("ccorch",)
     draft: bool = True
 
 
@@ -49,7 +63,7 @@ class GitHubConfig:
 class ReviewConfig:
     enabled: bool = True
     max_fix_rounds: int = 2
-    allowed_tools: list[str] = field(default_factory=lambda: ["Read", "Glob", "Grep"])
+    allowed_tools: tuple[str, ...] = ("Read", "Glob", "Grep")
 
 
 @dataclass(frozen=True)
@@ -66,8 +80,6 @@ class Config:
             raise ConfigError("max_parallel must be >= 1")
         if self.review.max_fix_rounds < 0:
             raise ConfigError("review.max_fix_rounds must be >= 0")
-        if not self.agent.command:
-            raise ConfigError("agent.command must not be empty")
 
 
 def load_config(path: Path | str | None = None) -> Config:
@@ -116,8 +128,9 @@ def _check_type(value: Any, hint: Any, key: str) -> Any:
         ok = isinstance(value, int) and not isinstance(value, bool)
     elif hint is str:
         ok = isinstance(value, str)
-    elif text.startswith("list[str]"):
+    elif text == "tuple[str, ...]":
         ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+        value = tuple(value) if ok else value
     elif text == "str | None":
         ok = isinstance(value, str)
     elif text == "float | None":
@@ -126,19 +139,20 @@ def _check_type(value: Any, hint: Any, key: str) -> Any:
     else:  # pragma: no cover - guards against new field types without a check
         raise ConfigError(f"unsupported config type for {key}: {hint}")
     if not ok:
-        raise ConfigError(f"invalid value for {key}: {value!r} (expected {text})")
+        expected = "list of strings" if text == "tuple[str, ...]" else text
+        raise ConfigError(f"invalid value for {key}: {value!r} (expected {expected})")
     return value
 
 
 EXAMPLE_CONFIG = """\
 # claude-code-orchestrator configuration
 max_parallel = 2          # how many Claude Code agents run at once
-state_dir = ".ccorch"     # run state and worktrees live here (git-ignored)
+state_dir = ".ccorch"     # where the run state file (state.json) is kept
 
 [agent]
 command = ["claude"]      # headless Claude Code CLI
 # model = "sonnet"     # any model alias the claude CLI accepts
-permission_mode = "acceptEdits"
+permission_mode = "acceptEdits"   # see claude --help for --permission-mode
 allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 # max_budget_usd = 5.0    # per agent run
 timeout_seconds = 1800
@@ -146,7 +160,7 @@ timeout_seconds = 1800
 [git]
 base_branch = "main"
 branch_prefix = "ccorch/"
-worktree_dir = ".ccorch/worktrees"
+worktree_dir = ".ccorch/worktrees"   # one checkout per task, relative to the repo root
 remote = "origin"
 
 [github]

@@ -18,7 +18,7 @@ def test_example_config_round_trips(tmp_path):
     path.write_text(EXAMPLE_CONFIG)
     config = load_config(path)
     assert config.max_parallel == 2
-    assert config.agent.command == ["claude"]
+    assert config.agent.command == ("claude",)
     assert config.github.enabled is False
     assert config.review.max_fix_rounds == 2
 
@@ -46,6 +46,10 @@ def test_nested_values_override_defaults():
         ({"agent": "claude"}, "must be a table"),
         ({"max_parallel": 0}, "max_parallel must be >= 1"),
         ({"agent": {"command": []}}, "agent.command must not be empty"),
+        ({"agent": {"permission_mode": "acceptedits"}}, "permission_mode must be one of"),
+        ({"agent": {"timeout_seconds": 0}}, "timeout_seconds must be > 0"),
+        ({"agent": {"max_budget_usd": 0}}, "max_budget_usd must be > 0"),
+        ({"review": {"max_fix_rounds": -1}}, "max_fix_rounds must be >= 0"),
     ],
 )
 def test_invalid_config_is_rejected(data, message):
@@ -58,3 +62,9 @@ def test_invalid_toml(tmp_path):
     path.write_text("max_parallel = [")
     with pytest.raises(ConfigError, match="invalid TOML"):
         load_config(path)
+
+
+def test_config_is_hashable_and_immutable():
+    config = config_from_dict({"agent": {"allowed_tools": ["Read"]}})
+    assert config.agent.allowed_tools == ("Read",)
+    hash(config)
