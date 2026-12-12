@@ -8,8 +8,13 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, ConfigError, load_config
-from .tasks import PlanError, load_plan
+from .agent import ClaudeAgent
+from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
+from .orchestrator import Orchestrator, state_path
+from .proc import CommandRunner, SubprocessRunner
+from .state import StateStore
+from .tasks import Plan, PlanError, load_plan
+from .worktree import WorktreeError, WorktreeManager
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -33,6 +38,15 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="validate a plan and print its execution order")
     show.add_argument("plan", help="plan file (.toml or .json)")
     show.set_defaults(func=cmd_show)
+
+    run = sub.add_parser("run", help="run the plan's tasks with Claude Code agents")
+    run.add_argument("plan", help="plan file (.toml or .json)")
+    run.add_argument("--only", nargs="+", metavar="TASK", help="run only these task ids")
+    run.add_argument("--dry-run", action="store_true", help="print what would run and exit")
+    run.set_defaults(func=cmd_run)
+
+    status = sub.add_parser("status", help="show the state of the last run")
+    status.set_defaults(func=cmd_status)
     return parser
 
 
@@ -63,6 +77,68 @@ def cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def repo_root(runner: CommandRunner) -> Path:
+    result = runner.run(["git", "rev-parse", "--show-toplevel"])
+    if not result.ok:
+        raise WorktreeError("ccorch must run inside a git repository")
+    return Path(result.stdout.strip())
+
+
+def build_orchestrator(
+    config: Config, plan: Plan, runner: CommandRunner | None = None, root: Path | None = None
+) -> Orchestrator:
+    runner = runner or SubprocessRunner()
+    root = root or repo_root(runner)
+    return Orchestrator(
+        config=config,
+        plan=plan,
+        state=StateStore(state_path(root, config)),
+        agent=ClaudeAgent(config.agent, runner),
+        worktrees=WorktreeManager(root, config.git, runner),
+    )
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    plan = load_plan(args.plan)
+    if args.dry_run:
+        print(f"would run {len(args.only or plan.ids)} task(s) with max_parallel={config.max_parallel}:")
+        for task in plan.topological_order():
+            if not args.only or task.id in args.only:
+                print(f"  - {task.id}: {task.title}")
+        return 0
+    orchestrator = build_orchestrator(config, plan)
+    try:
+        summary = orchestrator.run(only=args.only)
+    except KeyError as exc:
+        print(f"error: {exc.args[0]}", file=sys.stderr)
+        return 2
+    print(
+        f"succeeded: {len(summary.succeeded)}  failed: {len(summary.failed)}  "
+        f"skipped: {len(summary.skipped)}  needs human: {len(summary.needs_human)}  "
+        f"cost: ${summary.cost_usd:.2f}"
+    )
+    return 0 if summary.ok else 1
+
+
+def cmd_status(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    path = state_path(repo_root(SubprocessRunner()), config)
+    if not path.exists():
+        print("no runs yet")
+        return 0
+    states = StateStore(path).all()
+    width = max(len(s.id) for s in states)
+    for s in states:
+        extra = []
+        if s.pr_url:
+            extra.append(s.pr_url)
+        if s.error:
+            extra.append(s.error.splitlines()[0][:100])
+        print(f"{s.id:<{width}}  {s.status.value:<11}  ${s.cost_usd:>6.2f}  {'  '.join(extra)}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -73,6 +149,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except PlanError as exc:
         print(f"plan error: {exc}", file=sys.stderr)
+        return 2
+    except WorktreeError as exc:
+        print(f"git error: {exc}", file=sys.stderr)
         return 2
 
 
