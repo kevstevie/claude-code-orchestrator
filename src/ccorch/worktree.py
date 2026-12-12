@@ -235,10 +235,51 @@ class WorktreeManager:
         with self._lock:  # `push -u` writes .git/config
             self._git(["push", "-u", self.config.remote, self.branch_for(task_id)], cwd=path)
 
-    def remove(self, task_id: str) -> None:
-        """Remove the worktree directory; the branch and its commits are kept."""
+    def remove(self, task_id: str, force: bool = True) -> None:
+        """Remove the worktree directory; the branch and its commits are kept.
+
+        Without `force`, git itself refuses a worktree with uncommitted changes.
+        """
         with self._lock:
             path = self.path_for(task_id)
             if path.exists():
-                self._git(["worktree", "remove", "--force", str(path)])
+                self._git(["worktree", "remove", *(["--force"] if force else []), str(path)])
             self._git(["worktree", "prune"])
+
+    def prune(self) -> None:
+        with self._lock:
+            self._git(["worktree", "prune"])
+
+    def removal_blocker(self, task_id: str) -> str | None:
+        """Why removing this task's worktree could lose work that is not on its branch (None if safe)."""
+        path = self.path_for(task_id)
+        registered = self._registered_worktrees()
+        if path not in registered:
+            return "not a git worktree created by ccorch; remove it by hand"
+        if registered[path].get("locked") is not None:
+            return "locked with `git worktree lock`"
+        if not self._is_task_worktree(path, task_id):
+            return (f"HEAD is not on {self.branch_for(task_id)} (a detached HEAD, another branch or a "
+                    "rebase in progress); commits there could be lost, so sort it out by hand")
+        return None
+
+    def ignored_files(self, task_id: str) -> list[str]:
+        """Git-ignored files and folders in the task's worktree (removed along with it)."""
+        out = self._git(
+            ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory"],
+            cwd=self.path_for(task_id), check=False,
+        ).stdout
+        return sorted(p.rstrip("/") for p in out.split("\0") if p)
+
+    def _registered_worktrees(self) -> dict[Path, dict[str, str]]:
+        out = self._git(["worktree", "list", "--porcelain"]).stdout
+        result: dict[Path, dict[str, str]] = {}
+        current: dict[str, str] | None = None
+        for line in out.splitlines():
+            if line.startswith("worktree "):
+                current = {}
+                result[Path(line.removeprefix("worktree ")).resolve()] = current
+            elif current is not None and line:
+                key, _, value = line.partition(" ")
+                current[key] = value
+        return result

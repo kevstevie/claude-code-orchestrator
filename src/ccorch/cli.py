@@ -17,7 +17,7 @@ from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
 from .runlog import RunRecorder
 from .verify import Verifier
-from .state import StateError, StateStore, TaskStatus
+from .state import StateError, StateStore, TaskStatus, run_lock
 from .tasks import Plan, PlanError, load_plan, save_plan
 from .worktree import WorktreeError, WorktreeManager
 
@@ -69,6 +69,17 @@ def build_parser() -> argparse.ArgumentParser:
     reset = sub.add_parser("reset", help="mark tasks as pending so the next run does them again")
     reset.add_argument("tasks", nargs="+", metavar="TASK")
     reset.set_defaults(func=cmd_reset)
+
+    clean = sub.add_parser(
+        "clean", help="remove task worktrees (branches and commits are kept; git-ignored files are deleted)"
+    )
+    clean.add_argument("tasks", nargs="*", metavar="TASK",
+                       help="only these tasks (default: every task in the state; unfinished ones need --all)")
+    clean.add_argument("--all", action="store_true",
+                       help="also remove worktrees of tasks that did not succeed (failed, needs human, pending, ...)")
+    clean.add_argument("--force", action="store_true", help="also remove worktrees with uncommitted changes")
+    clean.add_argument("--dry-run", action="store_true", help="only print what would be removed")
+    clean.set_defaults(func=cmd_clean)
     return parser
 
 
@@ -249,6 +260,74 @@ def cmd_reset(args: argparse.Namespace) -> int:
         store.update(task_id, status=TaskStatus.PENDING, error=None, commit=None)
         print(f"{task_id}: pending")
     return 0
+
+
+def cmd_clean(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    runner = SubprocessRunner()
+    root = repo_root(runner)
+    path = state_path(root, config)
+    if not path.exists():
+        print("no runs yet")
+        return 0
+    worktrees = WorktreeManager(root, config.git, runner)
+    counts = {"removed": 0, "kept": 0, "failed": 0}
+    # a running `ccorch run` holds the lock; never pull a worktree out from under an agent,
+    # and read the state only once we hold it so a finishing run cannot be overwritten
+    with run_lock(path.parent):
+        store = StateStore(path)
+        states = {s.id: s for s in store.all()}
+        unknown = [t for t in args.tasks if t not in states]
+        if unknown:
+            print(f"error: no state for task(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        chosen = [states[t] for t in args.tasks] if args.tasks else list(states.values())
+        for s in chosen:
+            try:
+                outcome = _clean_one(s, worktrees, store, root, args)
+            except WorktreeError as exc:
+                print(f"failed {s.id}: {exc}", file=sys.stderr)
+                outcome = "failed"
+            if outcome:
+                counts[outcome] += 1
+    verb = "would remove" if args.dry_run else "removed"
+    print(f"{verb} {counts['removed']} worktree(s), kept {counts['kept']}, failed {counts['failed']}; "
+          "branches are unchanged")
+    return 1 if counts["failed"] else 0
+
+
+def _clean_one(s, worktrees: WorktreeManager, store: StateStore, root: Path, args: argparse.Namespace) -> str | None:
+    """Remove one task's worktree if allowed. Returns removed, kept or None (nothing there)."""
+    tree = worktrees.path_for(s.id)
+    label = f"{s.id} ({tree.relative_to(root) if tree.is_relative_to(root) else tree})"
+    if not tree.exists():
+        if s.worktree and not args.dry_run:
+            worktrees.prune()  # deleted by hand: forget git's record of it too
+            store.update(s.id, worktree=None)
+            print(f"{s.id}: worktree already gone")
+        return None
+    if s.status != TaskStatus.SUCCEEDED and not args.all:
+        print(f"kept {label}: {s.status.value} (use --all)")
+        return "kept"
+    blocker = worktrees.removal_blocker(s.id)
+    if blocker:  # even --force cannot make this safe
+        print(f"kept {label}: {blocker}")
+        return "kept"
+    if worktrees.has_changes(tree) and not args.force:
+        print(f"kept {label}: uncommitted changes (use --force to remove them)")
+        return "kept"
+    ignored = worktrees.ignored_files(s.id)
+    also = ""
+    if ignored:
+        shown = ", ".join(ignored[:5]) + (f" and {len(ignored) - 5} more" if len(ignored) > 5 else "")
+        also = f"; git-ignored files go with it: {shown}"
+    if args.dry_run:
+        print(f"would remove {label}{also}")
+        return "removed"
+    worktrees.remove(s.id, force=args.force)
+    store.update(s.id, worktree=None)
+    print(f"removed {label}{also}")
+    return "removed"
 
 
 def main(argv: Sequence[str] | None = None) -> int:
