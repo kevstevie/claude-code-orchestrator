@@ -12,10 +12,11 @@ from .agent import ClaudeAgent
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
+from .planner import Planner
 from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
 from .state import StateError, StateStore, TaskStatus
-from .tasks import Plan, PlanError, load_plan
+from .tasks import Plan, PlanError, load_plan, save_plan
 from .worktree import WorktreeError, WorktreeManager
 
 
@@ -40,6 +41,13 @@ def build_parser() -> argparse.ArgumentParser:
     show = sub.add_parser("show", help="validate a plan and print its execution order")
     show.add_argument("plan", help="plan file (.toml or .json)")
     show.set_defaults(func=cmd_show)
+
+    plan = sub.add_parser("plan", help="ask Claude Code to split a goal into a task plan")
+    plan.add_argument("goal", help="what you want built, in plain words")
+    plan.add_argument("-o", "--output", default="plan.json", help="where to write the plan (default: plan.json)")
+    plan.add_argument("--max-tasks", type=int, default=8)
+    plan.add_argument("--force", action="store_true", help="overwrite an existing plan file")
+    plan.set_defaults(func=cmd_plan)
 
     run = sub.add_parser("run", help="run the plan's tasks with Claude Code agents")
     run.add_argument("plan", help="plan file (.toml or .json)")
@@ -111,6 +119,23 @@ def build_orchestrator(
         github=GitHubClient(config.github, runner, cwd=root) if config.github.enabled else None,
         reviewer=Reviewer(config.review, agent) if config.review.enabled else None,
     )
+
+
+def cmd_plan(args: argparse.Namespace) -> int:
+    output = Path(args.output)
+    if output.exists() and not args.force:
+        print(f"{output} already exists (use --force to overwrite)", file=sys.stderr)
+        return 1
+    config = load_config(args.config)
+    runner = SubprocessRunner()
+    planner = Planner(ClaudeAgent(config.agent, runner), allowed_tools=list(config.review.allowed_tools))
+    plan, cost = planner.plan(args.goal, cwd=repo_root(runner), max_tasks=args.max_tasks)
+    save_plan(plan, output)
+    print(f"wrote {output} with {len(plan.tasks)} task(s) (cost ${cost:.2f}); review it, then: ccorch run {output}")
+    for task in plan.topological_order():
+        deps = f"  (after: {', '.join(task.depends_on)})" if task.depends_on else ""
+        print(f"  - {task.id}: {task.title}{deps}")
+    return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
