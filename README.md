@@ -85,7 +85,7 @@ depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시
 | `ccorch check-config` | 설정 검증 후 출력 |
 | `ccorch show PLAN` | 계획 검증, 실행 순서 출력 |
 | `ccorch plan GOAL [-o plan.json] [--max-tasks N] [--force]` | 플래너로 계획 작성. 응답을 쓸 수 없으면 `.ccorch/planner-output.txt`에 원문 저장 |
-| `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도 |
+| `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도. `needs_human` 작업은 `--only`로 이름을 지정할 때만 다시 시도 |
 | `ccorch status` | 마지막 실행 상태 |
 | `ccorch reset ID ...` | 작업을 pending으로 되돌림 (성공한 작업도 다시 실행하게 할 때) |
 
