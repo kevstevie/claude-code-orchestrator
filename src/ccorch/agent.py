@@ -1,0 +1,152 @@
+"""Run Claude Code headlessly (`claude -p ... --output-format json`) and parse the result."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Sequence
+
+from .config import AgentConfig
+from .proc import CommandRunner
+from .tasks import Task
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    ok: bool
+    text: str
+    session_id: str | None = None
+    cost_usd: float = 0.0
+    num_turns: int = 0
+    error: str | None = None
+    raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+
+
+class ClaudeAgent:
+    """Invokes the Claude Code CLI in print mode inside a working directory.
+
+    The prompt is sent on stdin rather than as an argument, so long prompts (a review prompt
+    carries a whole diff) cannot hit the OS limit on argument length, and a prompt that starts
+    with "-" is never parsed as a flag.
+    """
+
+    def __init__(self, config: AgentConfig, runner: CommandRunner):
+        self.config = config
+        self.runner = runner
+
+    def build_args(
+        self,
+        *,
+        resume: str | None = None,
+        allowed_tools: Sequence[str] | None = None,
+        permission_mode: str | None = None,
+        append_system_prompt: str | None = None,
+    ) -> list[str]:
+        cfg = self.config
+        args = [*cfg.command, "-p", "--output-format", "json"]
+        args += ["--permission-mode", permission_mode or cfg.permission_mode]
+        tools = cfg.allowed_tools if allowed_tools is None else allowed_tools
+        if tools:
+            args += ["--allowedTools", ",".join(tools)]
+        if cfg.model:
+            args += ["--model", cfg.model]
+        if cfg.max_budget_usd is not None:
+            args += ["--max-budget-usd", f"{cfg.max_budget_usd:g}"]
+        if append_system_prompt:
+            args += ["--append-system-prompt", append_system_prompt]
+        if resume:
+            args += ["--resume", resume]
+        args += list(cfg.extra_args)
+        return args
+
+    def run(self, prompt: str, cwd: Path, **options: Any) -> AgentResult:
+        args = self.build_args(**options)
+        result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
+        payload = parse_json_output(result.stdout)
+        if payload is None:
+            detail = (result.stderr or result.stdout).strip()[-2000:]
+            return AgentResult(ok=False, text="", error=f"exit {result.returncode}: {detail or 'no output'}")
+        is_error = bool(payload.get("is_error")) or result.returncode != 0
+        text = str(payload.get("result") or "")
+        return AgentResult(
+            ok=not is_error,
+            text=text,
+            session_id=payload.get("session_id"),
+            cost_usd=float(payload.get("total_cost_usd") or 0.0),
+            num_turns=int(payload.get("num_turns") or 0),
+            error=_error_text(payload, text, result.returncode, result.stderr) if is_error else None,
+            raw=payload,
+        )
+
+
+def _error_text(payload: dict[str, Any], text: str, returncode: int, stderr: str) -> str:
+    """Best available reason for a failed run (error results often carry no `result` text)."""
+    parts = []
+    subtype = payload.get("subtype")
+    if subtype and subtype != "success":
+        parts.append(str(subtype))
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        parts += [str(e) for e in errors if e]
+    if text:
+        parts.append(text)
+    if not parts:
+        parts.append((stderr or "").strip()[-500:] or f"exit {returncode}")
+    return ": ".join(parts)
+
+
+def parse_json_output(stdout: str) -> dict[str, Any] | None:
+    """Parse the CLI's JSON result. Tolerates log lines before the final JSON object."""
+    text = stdout.strip()
+    if not text:
+        return None
+    candidates = [text] + [line for line in reversed(text.splitlines()) if line.lstrip().startswith("{")]
+    fallback: dict[str, Any] | None = None
+    for candidate in candidates:
+        try:
+            value = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(value, list):  # stream-json style: take the last result message
+            value = next(
+                (i for i in reversed(value) if isinstance(i, dict) and i.get("type") == "result"), None
+            )
+        if not isinstance(value, dict):
+            continue
+        if value.get("type") == "result":
+            return value
+        if fallback is None:
+            fallback = value
+    return fallback
+
+
+WORKER_SYSTEM_PROMPT = (
+    "You are one worker in an automated multi-agent harness. Work only inside the current "
+    "directory, which is a git worktree dedicated to your task. Do not run git commit, git push "
+    "or create pull requests: the harness commits and publishes your changes. Keep changes focused "
+    "on the task, add or update tests, and run them before you finish. End with a short summary of "
+    "what you changed and how you verified it."
+)
+
+
+def task_prompt(task: Task, goal: str = "") -> str:
+    lines = []
+    if goal:
+        lines += [f"Overall project goal: {goal}", ""]
+    lines += [f"Task ID: {task.id}", f"Task: {task.title}", "", task.prompt]
+    if task.acceptance:
+        lines += ["", "Acceptance criteria:"] + [f"- {item}" for item in task.acceptance]
+    return "\n".join(lines)
+
+
+def fix_prompt(task: Task, review_comments: Sequence[str], summary: str = "") -> str:
+    lines = [
+        f"A reviewer looked at your changes for task {task.id} ({task.title}) and requested changes.",
+    ]
+    if summary:
+        lines += ["", f"Review summary: {summary}"]
+    if review_comments:
+        lines += ["", "Address each point:"] + [f"- {c}" for c in review_comments]
+    lines += ["", "Update the code and tests, run the tests, and summarize what you changed."]
+    return "\n".join(lines)
