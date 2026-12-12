@@ -155,7 +155,7 @@ allowed_tools = ["Read", "Glob", "Grep"]
 - 선행 작업이 둘 이상인 작업의 PR은 기본 브랜치를 대상으로 열리므로, 선행 PR이 병합되기 전까지 그 변경도 diff에 함께 보입니다.
 - 기본값에서는 리뷰에서 승인된 PR도 draft로 남습니다. `github.ready_when_approved = true`면 준비 완료로 표시하되, 선행 PR이 아직 열려 있으면 건너뜁니다. 병합은 항상 사람이 합니다.
 - 플래너는 저장소 루트에서 실행됩니다. 도구 차단에 의존하며, 혹시 파일이 바뀌어도 하네스가 되돌리지는 않습니다.
-- 실제 `claude` CLI로 끝까지 돌리는 테스트는 CI에 없습니다. 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다.
+- CI의 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다. 실제 `claude`로 하는 통합 테스트는 직접 켜야만 돌아갑니다(아래 개발 참고).
 
 ## 구조
 
@@ -180,6 +180,12 @@ src/ccorch/
 ```bash
 python3 -m pip install -e ".[dev]"
 python3 -m pytest
+```
+
+실제 `claude` CLI로 작업 하나와 리뷰 한 번을 돌리는 통합 테스트도 있습니다. 로그인된 Claude Code 계정을 쓰고 비용이 들기 때문에(실행마다 `CCORCH_E2E_BUDGET_USD`, 기본 0.5달러 한도) 직접 켤 때만 실행됩니다. GitHub에는 접근하지 않습니다.
+
+```bash
+CCORCH_E2E=1 python3 -m pytest -m e2e -v -s
 ```
 
 이 저장소 자체도 이슈, 브랜치, PR, 리뷰를 거쳐 만들어졌습니다. 진행 기록은 로드맵 이슈 #1에 있습니다.
