@@ -1,0 +1,4 @@
+description = "One module built in three dependent steps (each task needs the one before)"
+check = ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+visible_check = ["python3", "-m", "unittest", "test_visible"]
+timeout_seconds = 120

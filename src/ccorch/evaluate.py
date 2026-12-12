@@ -411,7 +411,7 @@ def _grade(case: BenchCase, repo: Path, scratch: Path, start: str, head: str, se
            result: TrialResult | None, log_name: str = "check.log") -> bool:
     """Check out `head` in a temporary directory, add the hidden tests and run the check. The
     directory is deleted at once, so the hidden tests never stay on disk where a later trial's
-    agent could find them. Exit 126/127 or a timeout means the check could not judge the work."""
+    agent could find them. Exit 126/127 (the check could not start) breaks the trial; a timeout counts as a failure."""
     runner = settings.runner
     with tempfile.TemporaryDirectory(prefix="ccorch-grade-") as tmp:
         grade = Path(tmp) / "grade"

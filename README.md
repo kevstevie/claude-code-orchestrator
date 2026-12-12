@@ -257,6 +257,18 @@ total: $1.30, input 512,300 tokens (cache read 68%, cache write 61,200), output 
 모든 작업이 리뷰 직전에서 멈출 수 있습니다. 이럴 때는 `max_parallel = 1`이나 `--only`로 나눠 실행하세요.
 다시 실행한 작업의 리뷰·검증 수정 횟수는 0부터 다시 셉니다.
 
+## 평가
+
+하네스가 `claude -p` 한 세션보다 나은지 재는 도구가 있습니다(`ccorch eval`). 같은 케이스를 기준선과 하네스 조건(검증, 리뷰, 세션 이어 가기 유무)으로 풀게 하고, 에이전트가 끝난 뒤에야 넣는 숨은 테스트로 채점해 통과율, 비용, 시간, claude 실행 수, 프롬프트 캐시 적중률을 비교합니다.
+
+```bash
+ccorch eval check bench/                                  # 케이스 확인 (claude 없이)
+ccorch eval run bench/ --trial-budget-usd 3 --trials 5    # 실제 claude 실행, 비용 발생
+ccorch eval report eval-results.jsonl --run-id <id>       # 기준선 대비 차이와 95% 구간
+```
+
+**아직 실제 수치는 없습니다.** CI는 가짜 `claude`로 도구만 확인합니다. 실제로 재려면 로그인된 Claude Code가 필요하고 시도마다 비용이 듭니다. 예시 케이스 3개(`bench/`)는 도구 확인용이라 결론을 내기에는 부족합니다. 방법, 공정성 장치, 몇 번 돌려야 하는지, 한계(Bash가 있는 에이전트는 디스크의 숨은 테스트를 찾을 수 있음 등)는 [docs/evaluation.md](docs/evaluation.md)에 있습니다.
+
 ## 알려진 한계
 
 - 쌓인 PR은 선행 PR이 병합된 뒤 기본 브랜치로 옮겨지고 나서 병합해야 "Closes #이슈"가 동작합니다. 선행 PR을 squash 병합하면 쌓인 PR에 선행 커밋이 다시 보이거나 충돌할 수 있어, 기본 브랜치를 한 번 병합해 줘야 할 수 있습니다.
@@ -283,6 +295,11 @@ src/ccorch/
   jsonextract.py   모델 응답에서 마지막 JSON 객체 추출
   proc.py          서브프로세스 실행 (시간 제한, 프로세스 그룹 종료)
   runlog.py        claude 실행 기록 (.ccorch/logs)
+  bench.py         평가 벤치마크 케이스 로딩과 검사 (eval check)
+  evaluate.py      조건별 시도 실행과 숨은 테스트 채점 (eval run)
+  evalreport.py    결과 집계와 기준선 비교 (eval report)
+bench/             예시 벤치마크 케이스
+docs/evaluation.md 평가 방법
 ```
 
 ## 개발
