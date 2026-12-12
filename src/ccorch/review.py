@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-import json
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-
 from .agent import AgentResult, ClaudeAgent
 from .config import ReviewConfig
+from .jsonextract import extract_last_json
 from .tasks import Task
 
 MAX_DIFF_CHARS = 60_000
@@ -20,7 +17,8 @@ REVIEW_SYSTEM_PROMPT = (
     "Ignore pure style nits. Your final message must end with a JSON object in a ```json fenced block."
 )
 
-FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+# Tools a reviewer must never use, whatever the permission mode or extra CLI arguments.
+WRITE_TOOLS = ("Edit", "Write", "NotebookEdit", "Bash")
 
 
 @dataclass(frozen=True)
@@ -29,6 +27,9 @@ class ReviewVerdict:
     summary: str
     comments: tuple[str, ...] = field(default_factory=tuple)
     cost_usd: float = 0.0
+    # True when no real verdict exists (the run failed or its answer could not be parsed).
+    # Such a verdict is never an approval and must not be sent to the worker as review comments.
+    error: bool = False
 
 
 def review_prompt(task: Task, diff: str, goal: str = "") -> str:
@@ -62,12 +63,12 @@ def review_prompt(task: Task, diff: str, goal: str = "") -> str:
 
 
 def parse_verdict(text: str) -> ReviewVerdict:
-    data = _extract_json(text)
+    data = extract_last_json(text, "approved")
     if data is None:
         return ReviewVerdict(
             approved=False,
-            summary="The reviewer's answer did not contain a JSON verdict.",
-            comments=("Reviewer output could not be parsed; a human should look at this change.",),
+            summary="The reviewer's answer did not end with a valid JSON verdict.",
+            error=True,
         )
     approved = data.get("approved") is True
     comments = data.get("comments") or []
@@ -80,22 +81,6 @@ def parse_verdict(text: str) -> ReviewVerdict:
     )
 
 
-def _extract_json(text: str) -> dict[str, Any] | None:
-    candidates = [m.group(1) for m in FENCED_JSON_RE.finditer(text)][::-1]
-    start, end = text.rfind("{"), text.rfind("}")
-    while start != -1 and end > start:
-        candidates.append(text[start : end + 1])
-        start = text.rfind("{", 0, start)
-    for candidate in candidates:
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict) and "approved" in value:
-            return value
-    return None
-
-
 class Reviewer:
     def __init__(self, config: ReviewConfig, agent: ClaudeAgent):
         self.config = config
@@ -105,27 +90,34 @@ class Reviewer:
         result: AgentResult = self.agent.run(
             review_prompt(task, diff, goal),
             cwd=cwd,
-            allowed_tools=self.config.allowed_tools,
+            allowed_tools=[t for t in self.config.allowed_tools if t not in WRITE_TOOLS],
+            disallowed_tools=WRITE_TOOLS,
             permission_mode="plan",
             append_system_prompt=REVIEW_SYSTEM_PROMPT,
+            include_extra_args=False,
         )
         if not result.ok:
             return ReviewVerdict(
                 approved=False,
                 summary=f"The review run failed: {result.error}",
-                comments=("The automated review could not run; a human should review this change.",),
                 cost_usd=result.cost_usd,
+                error=True,
             )
         verdict = parse_verdict(result.text)
-        return ReviewVerdict(verdict.approved, verdict.summary, verdict.comments, result.cost_usd)
+        return ReviewVerdict(verdict.approved, verdict.summary, verdict.comments, result.cost_usd, verdict.error)
 
 
 def format_review_comment(verdict: ReviewVerdict, round_number: int, max_rounds: int) -> str:
-    icon = "✅ Approved" if verdict.approved else "🔁 Changes requested"
+    if verdict.error:
+        icon = "⚠️ Review could not be completed"
+    else:
+        icon = "✅ Approved" if verdict.approved else "🔁 Changes requested"
     lines = [f"### Automated review (round {round_number}): {icon}", "", verdict.summary or "_No summary._"]
     if verdict.comments:
         lines += [""] + [f"- {c}" for c in verdict.comments]
-    if not verdict.approved:
+    if verdict.error:
+        lines += ["", "_No verdict, so nothing is sent back to the agent; this PR needs a human._"]
+    elif not verdict.approved:
         if round_number <= max_rounds:
             lines += ["", "_The agent will address these comments and push an update._"]
         else:

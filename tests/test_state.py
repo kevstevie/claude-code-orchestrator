@@ -78,3 +78,11 @@ def test_corrupt_state_file_is_reported(tmp_path):
 def test_finished_statuses():
     assert TaskStatus.SUCCEEDED.finished and TaskStatus.SKIPPED.finished
     assert not TaskStatus.PENDING.finished and not TaskStatus.RUNNING.finished
+
+
+def test_get_returns_a_snapshot(tmp_path):
+    store = StateStore(tmp_path / "s.json")
+    before = store.get("a")
+    store.update("a", attempts=3)
+    assert before.attempts == 0
+    assert store.get("a").attempts == 3

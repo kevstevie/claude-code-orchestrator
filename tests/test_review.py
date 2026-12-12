@@ -33,7 +33,18 @@ def test_parse_verdict_variants():
     # "approved": "yes" is not a real approval
     assert not parse_verdict('{"approved": "yes"}').approved
     bad = parse_verdict("no json here")
-    assert not bad.approved and "could not be parsed" in bad.comments[0]
+    assert not bad.approved and bad.error and bad.comments == ()
+
+
+def test_parse_verdict_never_falls_back_to_an_earlier_approval():
+    # a broken final fenced block must not let an earlier quoted approval win
+    text = verdict_text(True) + "\nActually:\n```json\n{\"approved\": false, \"summary\": \n```"
+    v = parse_verdict(text)
+    assert not v.approved and v.error
+    # without fences, braces inside strings do not confuse the parser
+    text = 'Example: {"approved": true}. Verdict: {"approved": false, "summary": "a } b", "comments": ["c"]}'
+    v = parse_verdict(text)
+    assert not v.approved and not v.error and v.summary == "a } b"
 
 
 def test_review_prompt_truncates_large_diffs():
@@ -52,13 +63,24 @@ def test_reviewer_uses_read_only_tools(tmp_path):
     args = runner.calls[0]["args"]
     assert args[args.index("--allowedTools") + 1] == "Read,Glob,Grep"
     assert args[args.index("--permission-mode") + 1] == "plan"
+    assert args[args.index("--disallowedTools") + 1] == "Edit,Write,NotebookEdit,Bash"
+
+
+def test_reviewer_drops_write_tools_and_extra_args(tmp_path):
+    runner = FakeRunner(lambda args, cwd, input: (0, claude_json(result=verdict_text(True))))
+    agent_config = config_from_dict({"agent": {"extra_args": ["--dangerously-skip-permissions"]}}).agent
+    reviewer = Reviewer(ReviewConfig(allowed_tools=("Read", "Edit")), ClaudeAgent(agent_config, runner))
+    reviewer.review(Task(id="t", title="T", prompt="p"), "+x", tmp_path)
+    args = runner.calls[0]["args"]
+    assert args[args.index("--allowedTools") + 1] == "Read"
+    assert "--dangerously-skip-permissions" not in args
 
 
 def test_reviewer_run_failure_is_not_an_approval(tmp_path):
     runner = FakeRunner(lambda args, cwd, input: (1, claude_json(result="rate limited", is_error=True)))
     reviewer = Reviewer(ReviewConfig(), ClaudeAgent(config_from_dict({}).agent, runner))
     verdict = reviewer.review(Task(id="t", title="T", prompt="p"), "+x", tmp_path)
-    assert not verdict.approved and "rate limited" in verdict.summary
+    assert not verdict.approved and verdict.error and "rate limited" in verdict.summary
 
 
 def test_format_review_comment():
@@ -142,3 +164,56 @@ def test_zero_fix_rounds_means_review_only(repo):
     orch, fake, _ = build(repo, scripted_claude([(False, ["x"])]), max_fix_rounds=0)
     assert orch.run().needs_human == ["a"]
     assert len(fake.claude_calls) == 2
+
+
+def test_unparseable_review_goes_to_a_human_without_a_fix_round(repo):
+    def behaviour(task_id, prompt, cwd, args):
+        if prompt.startswith("You are reviewing"):
+            return "I could not decide."
+        Path(cwd, f"{task_id}.txt").write_text("x")
+        return "worked"
+
+    orch, fake, _ = build(repo, behaviour)
+    assert orch.run().needs_human == ["a"]
+    assert len(fake.claude_calls) == 2  # worker + one review, no fix run
+    assert "review failed" in orch.state.get("a").error
+
+
+def test_reviewer_that_edits_files_is_not_trusted(repo):
+    def behaviour(task_id, prompt, cwd, args):
+        if prompt.startswith("You are reviewing"):
+            Path(cwd, "sneaky.txt").write_text("x")
+            return verdict_text(True)
+        Path(cwd, f"{task_id}.txt").write_text("x")
+        return "worked"
+
+    orch, fake, _ = build(repo, behaviour)
+    assert orch.run().needs_human == ["a"]
+    worktree = Path(orch.state.get("a").worktree)
+    assert not (worktree / "sneaky.txt").exists()
+    assert "modified files" in orch.state.get("a").error
+
+
+def test_fix_run_that_changes_nothing_goes_to_a_human(repo):
+    def behaviour(task_id, prompt, cwd, args):
+        if prompt.startswith("You are reviewing"):
+            return verdict_text(False, ["x"])
+        if not prompt.startswith("A reviewer looked"):
+            Path(cwd, f"{task_id}.txt").write_text("x")
+        return "worked"
+
+    orch, fake, _ = build(repo, behaviour)
+    assert orch.run().needs_human == ["a"]
+    assert len(fake.claude_calls) == 3
+    assert "changed nothing" in orch.state.get("a").error
+
+
+def test_failed_pr_comment_does_not_fail_the_task(repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    orch, fake, gh = build(repo, scripted_claude([(True,)]), github=True)
+    gh.fail_next[("pr", "comment")] = "HTTP 502"
+    assert orch.run().ok
+    assert orch.state.get("a").review_approved is True

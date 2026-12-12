@@ -10,7 +10,7 @@ from typing import Callable, Sequence
 from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, fix_prompt, task_prompt
 from .config import Config
 from .github import GitHubClient, issue_body, pr_body
-from .review import Reviewer, format_review_comment
+from .review import Reviewer, ReviewVerdict, format_review_comment
 from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
 from .worktree import WorktreeManager
@@ -231,32 +231,52 @@ class Orchestrator:
             round_number += 1
             verdict = self.reviewer.review(task, self.worktrees.diff(path), path, self.plan.goal)
             self._add_cost(task.id, verdict.cost_usd)
+            if self.worktrees.discard_uncommitted(path):
+                # the reviewer is read-only; anything it changed is thrown away and not trusted
+                verdict = ReviewVerdict(False, "The reviewer modified files, which it must not do.",
+                                        cost_usd=verdict.cost_usd, error=True)
             self.state.update(task.id, review_rounds=round_number, review_approved=verdict.approved)
-            self.log(f"[{task.id}] review {round_number}: {'approved' if verdict.approved else 'changes requested'}")
-            pr_number = self.state.get(task.id).pr_number
-            if self.github and pr_number is not None:
-                self.github.comment_pr(pr_number, format_review_comment(verdict, round_number, max_rounds))
+            outcome = "approved" if verdict.approved else ("error" if verdict.error else "changes requested")
+            self.log(f"[{task.id}] review {round_number}: {outcome}")
+            self._comment(task, format_review_comment(verdict, round_number, max_rounds))
             if verdict.approved:
                 return True
+            if verdict.error:
+                self.state.update(task.id, error=f"review failed: {verdict.summary}")
+                return False
             if round_number > max_rounds:
                 self.state.update(task.id, error=f"review not approved: {verdict.summary}")
                 return False
+            session = self.state.get(task.id).session_id
             fix = self.agent.run(
-                fix_prompt(task, verdict.comments, verdict.summary),
+                fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
                 cwd=path,
-                resume=self.state.get(task.id).session_id,
+                resume=session,
                 append_system_prompt=WORKER_SYSTEM_PROMPT,
             )
             self._add_cost(task.id, fix.cost_usd)
-            if not fix.ok:
-                raise TaskFailed(f"agent failed while addressing review: {fix.error}")
             if fix.session_id:
                 self.state.update(task.id, session_id=fix.session_id)
-            commit = self.worktrees.commit_all(path, f"Address review for {task.id} (round {round_number})")
-            if commit:
-                self.state.update(task.id, commit=commit)
-                if self.github:
-                    self.worktrees.push(path, task.id)
+            if not fix.ok:
+                raise TaskFailed(f"agent failed while addressing review: {fix.error}")
+            before = self.worktrees.head(path)
+            self.worktrees.commit_all(path, f"Address review for {task.id} (round {round_number})")
+            if self.worktrees.head(path) == before:
+                self.state.update(task.id, error="the agent changed nothing in response to the review")
+                return False
+            self.state.update(task.id, commit=self.worktrees.head(path))
+            if self.github:
+                self.worktrees.push(path, task.id)
+
+    def _comment(self, task: Task, body: str) -> None:
+        """Post on the task's PR. Best effort: a failed comment must not throw away a paid review."""
+        pr_number = self.state.get(task.id).pr_number
+        if not (self.github and pr_number is not None):
+            return
+        try:
+            self.github.comment_pr(pr_number, body)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[{task.id}] could not comment on PR #{pr_number}: {exc}")
 
     def _publish(self, task: Task, path: Path, summary: str) -> None:
         """Push the task branch and open its PR (once); later pushes update the same PR."""

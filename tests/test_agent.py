@@ -96,3 +96,12 @@ def test_prompts_include_task_details():
     assert "Ship v1" in text and "Task ID: t1" in text and "- tests pass" in text
     fix = fix_prompt(task, ["handle None"], summary="almost")
     assert "handle None" in fix and "almost" in fix and "t1" in fix
+
+
+def test_fix_prompt_restates_the_task_without_a_session():
+    from ccorch.agent import fix_prompt
+    from ccorch.tasks import Task
+
+    task = Task(id="t", title="T", prompt="build the thing")
+    assert "build the thing" not in fix_prompt(task, ["x"])
+    assert "build the thing" in fix_prompt(task, ["x"], include_task=True)
