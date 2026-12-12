@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 from typing import Any
 
-from .agent import ClaudeAgent
+from .agent import WRITE_TOOLS, ClaudeAgent, read_only_tools
+from .jsonextract import extract_last_json
 from .tasks import Plan, PlanError
 
 PLANNER_SYSTEM_PROMPT = (
@@ -29,7 +29,16 @@ PLAN_SCHEMA_HINT = """{
   ]
 }"""
 
-FENCED_RE = re.compile(r"```(?:json)?\s*(\{.*\})\s*```", re.DOTALL)
+TASK_KEYS = ("id", "title", "prompt", "depends_on", "acceptance")
+MAX_ID_LENGTH = 48
+
+
+class PlannerOutputError(PlanError):
+    """The planner ran but its answer was not a usable plan. `raw` keeps the answer for inspection."""
+
+    def __init__(self, message: str, raw: str):
+        super().__init__(message)
+        self.raw = raw
 
 
 def planner_prompt(goal: str, max_tasks: int) -> str:
@@ -42,46 +51,61 @@ def planner_prompt(goal: str, max_tasks: int) -> str:
     )
 
 
+def slugify(value: Any) -> str:
+    """Turn whatever id the model wrote ("Add CLI", "task_1") into a valid task id."""
+    slug = re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")
+    return slug[:MAX_ID_LENGTH].rstrip("-")
+
+
+def normalize_plan_data(data: dict[str, Any], goal: str) -> dict[str, Any]:
+    """Be lenient with what the model wrote: keep known task fields only and normalize ids.
+
+    Hand-written plans stay strict (Plan.from_dict); this only smooths over model output.
+    """
+    tasks = data.get("tasks")
+    if not isinstance(tasks, list):
+        raise PlanError("the planner's plan has no task list")
+    normalized = []
+    for raw in tasks:
+        if not isinstance(raw, dict):
+            raise PlanError("the planner's plan contains a task that is not an object")
+        task = {k: raw[k] for k in TASK_KEYS if k in raw}
+        task["id"] = slugify(task.get("id", ""))
+        deps = task.get("depends_on")
+        if isinstance(deps, list):
+            task["depends_on"] = list(dict.fromkeys(slugify(d) for d in deps))
+        normalized.append(task)
+    plan_goal = data.get("goal")
+    return {"goal": plan_goal if isinstance(plan_goal, str) and plan_goal.strip() else goal, "tasks": normalized}
+
+
 def parse_plan(text: str, goal: str, max_tasks: int) -> Plan:
-    data = _extract(text)
+    data = extract_last_json(text, "tasks")
     if data is None:
-        raise PlanError("the planner did not return a JSON plan")
-    data.setdefault("goal", goal)
-    if not data.get("goal"):
-        data["goal"] = goal
-    plan = Plan.from_dict(data)
+        raise PlannerOutputError("the planner did not return a JSON plan", text)
+    try:
+        plan = Plan.from_dict(normalize_plan_data(data, goal))
+    except PlanError as exc:
+        raise PlannerOutputError(str(exc), text) from exc
     if len(plan.tasks) > max_tasks:
-        raise PlanError(f"the planner returned {len(plan.tasks)} tasks (limit {max_tasks})")
+        raise PlannerOutputError(f"the planner returned {len(plan.tasks)} tasks (limit {max_tasks})", text)
     return plan
 
 
-def _extract(text: str) -> dict[str, Any] | None:
-    candidates = [m.group(1) for m in FENCED_RE.finditer(text)]
-    start = text.find("{")
-    if start != -1:
-        candidates.append(text[start : text.rfind("}") + 1])
-    for candidate in candidates:
-        try:
-            value = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict) and "tasks" in value:
-            return value
-    return None
-
-
 class Planner:
-    def __init__(self, agent: ClaudeAgent, allowed_tools: list[str] | None = None):
+    def __init__(self, agent: ClaudeAgent, allowed_tools=("Read", "Glob", "Grep")):
         self.agent = agent
-        self.allowed_tools = allowed_tools or ["Read", "Glob", "Grep"]
+        self.allowed_tools = read_only_tools(allowed_tools)
 
     def plan(self, goal: str, cwd: Path, max_tasks: int = 8) -> tuple[Plan, float]:
         result = self.agent.run(
             planner_prompt(goal, max_tasks),
             cwd=cwd,
             allowed_tools=self.allowed_tools,
+            disallowed_tools=WRITE_TOOLS,
             permission_mode="plan",
             append_system_prompt=PLANNER_SYSTEM_PROMPT,
+            include_extra_args=False,
         )
         if not result.ok:
             raise PlanError(f"the planner run failed: {result.error}")

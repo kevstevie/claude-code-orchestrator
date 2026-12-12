@@ -126,6 +126,14 @@ def parse_json_output(stdout: str) -> dict[str, Any] | None:
     return fallback
 
 
+# Tools a read-only run (planner, reviewer) must never use, whatever the permission mode.
+WRITE_TOOLS = ("Edit", "Write", "NotebookEdit", "Bash")
+
+
+def read_only_tools(tools) -> list[str]:
+    return [t for t in tools if t not in WRITE_TOOLS]
+
+
 WORKER_SYSTEM_PROMPT = (
     "You are one worker in an automated multi-agent harness. Work only inside the current "
     "directory, which is a git worktree dedicated to your task. Do not run git commit, git push "

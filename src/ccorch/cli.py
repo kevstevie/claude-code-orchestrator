@@ -12,7 +12,7 @@ from .agent import ClaudeAgent
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
-from .planner import Planner
+from .planner import Planner, PlannerOutputError
 from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
 from .state import StateError, StateStore, TaskStatus
@@ -45,7 +45,7 @@ def build_parser() -> argparse.ArgumentParser:
     plan = sub.add_parser("plan", help="ask Claude Code to split a goal into a task plan")
     plan.add_argument("goal", help="what you want built, in plain words")
     plan.add_argument("-o", "--output", default="plan.json", help="where to write the plan (default: plan.json)")
-    plan.add_argument("--max-tasks", type=int, default=8)
+    plan.add_argument("--max-tasks", type=positive_int, help="most tasks to plan (default: planner.max_tasks)")
     plan.add_argument("--force", action="store_true", help="overwrite an existing plan file")
     plan.set_defaults(func=cmd_plan)
 
@@ -121,15 +121,41 @@ def build_orchestrator(
     )
 
 
+def positive_int(text: str) -> int:
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"must be a positive whole number (got {text!r})")
+    return value
+
+
 def cmd_plan(args: argparse.Namespace) -> int:
     output = Path(args.output)
+    # check everything we can before the paid planner run
+    if output.suffix.lower() != ".json":
+        print(f"{output}: the plan is written as JSON, so the file name must end in .json", file=sys.stderr)
+        return 1
     if output.exists() and not args.force:
         print(f"{output} already exists (use --force to overwrite)", file=sys.stderr)
         return 1
+    if not output.parent.exists():
+        print(f"{output.parent} does not exist", file=sys.stderr)
+        return 1
     config = load_config(args.config)
     runner = SubprocessRunner()
-    planner = Planner(ClaudeAgent(config.agent, runner), allowed_tools=list(config.review.allowed_tools))
-    plan, cost = planner.plan(args.goal, cwd=repo_root(runner), max_tasks=args.max_tasks)
+    root = repo_root(runner)
+    max_tasks = args.max_tasks or config.planner.max_tasks
+    planner = Planner(ClaudeAgent(config.agent, runner), allowed_tools=config.planner.allowed_tools)
+    try:
+        plan, cost = planner.plan(args.goal, cwd=root, max_tasks=max_tasks)
+    except PlannerOutputError as exc:
+        raw = root / config.state_dir / "planner-output.txt"
+        raw.parent.mkdir(parents=True, exist_ok=True)
+        raw.write_text(exc.raw, encoding="utf-8")
+        print(f"error: {exc} (the planner's answer is saved in {raw})", file=sys.stderr)
+        return 2
     save_plan(plan, output)
     print(f"wrote {output} with {len(plan.tasks)} task(s) (cost ${cost:.2f}); review it, then: ccorch run {output}")
     for task in plan.topological_order():
