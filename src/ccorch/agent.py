@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -12,6 +13,67 @@ from .config import AgentConfig
 from .proc import CommandResult, CommandRunner
 from .runlog import RunRecorder
 from .tasks import Task
+
+
+@dataclass(frozen=True)
+class Usage:
+    """Token counts of one or more claude runs, as reported in the result's `usage`.
+
+    `input_tokens` counts only uncached input; cached input is split into tokens written to the
+    prompt cache and tokens read from it.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
+
+    @property
+    def total_input_tokens(self) -> int:
+        return self.input_tokens + self.cache_write_tokens + self.cache_read_tokens
+
+    @property
+    def cache_hit_ratio(self) -> float | None:
+        """Share of all input tokens served from the prompt cache (None without any input)."""
+        total = self.total_input_tokens
+        return self.cache_read_tokens / total if total else None
+
+    def __add__(self, other: "Usage") -> "Usage":
+        return Usage(
+            self.input_tokens + other.input_tokens,
+            self.output_tokens + other.output_tokens,
+            self.cache_write_tokens + other.cache_write_tokens,
+            self.cache_read_tokens + other.cache_read_tokens,
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "cache_write_tokens": self.cache_write_tokens,
+            "cache_read_tokens": self.cache_read_tokens,
+        }
+
+    @classmethod
+    def from_payload(cls, payload: dict[str, Any]) -> "Usage":
+        """Read `usage` from the CLI's JSON result; missing or malformed counts become 0."""
+        usage = payload.get("usage")
+        if not isinstance(usage, dict):
+            return cls()
+        return cls(
+            _count(usage.get("input_tokens")),
+            _count(usage.get("output_tokens")),
+            _count(usage.get("cache_creation_input_tokens")),
+            _count(usage.get("cache_read_input_tokens")),
+        )
+
+
+def _count(value: Any) -> int:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return 0
+    if value != value or value < 0 or value == float("inf"):  # nan, negative, inf
+        return 0
+    return int(value)
 
 
 @dataclass(frozen=True)
@@ -23,6 +85,7 @@ class AgentResult:
     num_turns: int = 0
     error: str | None = None
     raw: dict[str, Any] = field(default_factory=dict, compare=False, repr=False)
+    usage: Usage = field(default_factory=Usage)
 
 
 class ClaudeAgent:
@@ -71,12 +134,14 @@ class ClaudeAgent:
     def run(self, prompt: str, cwd: Path, *, label: tuple[str, str] | None = None, **options: Any) -> AgentResult:
         """Run claude once. `label` is (task id, kind of run) for the run log."""
         args = self.build_args(**options)
+        started_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
         started = time.monotonic()
         result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
         agent_result = interpret(result)
         if self.recorder is not None and label is not None:
             raw = {k: v for k, v in (agent_result.raw or {}).items() if k != "result"}
             self.recorder.record(label[0], label[1], {
+                "started_at": started_at,
                 "cwd": str(cwd),
                 "args": args,
                 "duration_seconds": round(time.monotonic() - started, 1),
@@ -85,6 +150,7 @@ class ClaudeAgent:
                 "session_id": agent_result.session_id,
                 "cost_usd": agent_result.cost_usd,
                 "num_turns": agent_result.num_turns,
+                "usage": agent_result.usage.to_dict(),
                 "error": agent_result.error,
                 "prompt": prompt,
                 "result": agent_result.text,
@@ -113,6 +179,7 @@ def interpret(result: CommandResult) -> AgentResult:
         num_turns=int(payload.get("num_turns") or 0),
         error=_error_text(payload, text, result.returncode, result.stderr) if is_error else None,
         raw=payload,
+        usage=Usage.from_payload(payload),
     )
 
 

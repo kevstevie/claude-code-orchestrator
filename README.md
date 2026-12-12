@@ -24,7 +24,7 @@ ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_par
     7. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
        변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 검증 → 다시 리뷰
        (review.max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
-ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
+ccorch status           → 작업별 상태, 비용, 캐시 적중률, PR, 실행 기록 위치
 ```
 
 상태는 `.ccorch/state.json`에 저장됩니다. 끝난 작업의 워크트리는 `ccorch clean`으로 지울 수 있습니다(아래 "워크트리 정리"). 중단된 실행은 다시 `ccorch run`을 하면 이어서 진행합니다.
@@ -35,7 +35,7 @@ ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
 claude를 실행할 때마다 `.ccorch/logs/<작업 id>/<번호>-<종류>.json`에 기록이 남습니다.
 종류는 `worker`(작업 실행과 재시도), `verify`(검증 명령), `verify-fix`(검증 수정), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
 `verify` 기록에는 프롬프트 대신 명령, 종료 코드, 출력 끝부분이 들어 있습니다.
-파일에는 보낸 프롬프트, 마지막 응답, 오류, 종료 코드, 비용, 세션 id, 걸린 시간, 실행 위치, claude 인자,
+파일에는 보낸 프롬프트, 마지막 응답, 오류, 종료 코드, 비용, 토큰 사용량(`usage`), 세션 id, 시작 시각, 걸린 시간, 실행 위치, claude 인자,
 claude가 돌려준 JSON 나머지(`raw`)와 stderr 끝부분이 들어 있습니다.
 작업이 `failed`나 `needs_human`으로 끝나면 여기서 에이전트가 무엇을 받고 무엇을 답했는지 볼 수 있습니다.
 
@@ -148,6 +148,7 @@ permission_mode = "acceptEdits"
 allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 # max_budget_usd = 5.0    # 실행 한 번당 한도 (claude --max-budget-usd)
 timeout_seconds = 1800
+resume_sessions = true    # 수정 라운드에서 작업 세션을 이어 감. false면 매번 새 세션
 # extra_args = []         # claude에 그대로 넘길 인자 (작업 에이전트에만 적용)
 
 [git]
@@ -214,6 +215,26 @@ timeout_seconds = 900
 모든 단계가 실제 Claude Code 실행이라 비용이 듭니다. 작업 하나당 최소 작업 실행 1회와 리뷰 1회이고,
 리뷰 수정 라운드마다 수정 1회와 리뷰 1회, 검증 수정 라운드마다 수정 1회가 더해집니다(검증 명령 자체는 claude를 부르지 않습니다). `ccorch status`와 실행 요약에 누적 비용(`total_cost_usd`)이 나옵니다.
 처음에는 `max_parallel = 1`, 작은 계획, `max_budget_usd`로 시작하길 권합니다.
+
+### 토큰과 프롬프트 캐시
+
+claude 실행마다 결과의 `usage`(캐시 없이 읽은 입력, 출력, 캐시 쓰기, 캐시 읽기 토큰)를 작업별로 더해 둡니다.
+`ccorch status`는 작업마다 캐시 적중률(캐시에서 읽은 입력 / 전체 입력)을, 맨 아래에 합계를 보여 줍니다.
+
+```
+add-tests   succeeded  $  0.42  verify ok  cache 71%
+...
+total: $1.30, input 512,300 tokens (cache read 68%, cache write 61,200), output 9,800
+```
+
+캐시를 어디에 둘지는 Claude Code가 정합니다. 하네스가 하는 일은 캐시를 다시 쓰기 좋게 프롬프트를 고정하는 것입니다.
+
+- 작업·리뷰·계획 실행의 시스템 프롬프트(`--append-system-prompt`)는 고정 문자열이라 실행마다 바뀌지 않습니다.
+- 리뷰 수정과 검증 수정은 작업 세션을 `--resume`으로 이어 가므로, 앞선 대화를 캐시에서 읽을 수 있습니다.
+  캐시는 보통 몇 분 지나면 만료되어, 검증이나 리뷰가 오래 걸리면 이어 가도 대화 전체를 다시 쓰게 될 수 있습니다.
+  실행 기록의 `started_at`과 `usage`로 실제로 그런지 확인할 수 있습니다.
+- 리뷰는 독립적인 판단을 위해 라운드마다 새 세션으로 시작합니다.
+- `agent.resume_sessions = false`로 하면 수정 라운드도 새 세션으로 시작합니다(작업 설명을 다시 보냄). 세션을 이어 가는 것이 비용을 얼마나 줄이는지 비교할 때 씁니다.
 
 ### 실행 전체 한도 (`max_total_cost_usd`)
 

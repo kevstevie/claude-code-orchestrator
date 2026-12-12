@@ -47,6 +47,11 @@ class TaskState:
     review_approved: bool | None = None
     verify_passed: bool | None = None
     verify_rounds: int = 0
+    # token counts summed over every claude run for the task (see agent.Usage)
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_write_tokens: int = 0
+    cache_read_tokens: int = 0
     updated_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:

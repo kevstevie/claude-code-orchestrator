@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, fix_prompt, task_prompt
+from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, Usage, fix_prompt, task_prompt
 from .config import Config
 from .github import GitHubClient, Ref, issue_body, pr_body
 from .review import Reviewer, ReviewVerdict, format_review_comment
@@ -280,10 +280,10 @@ class Orchestrator:
             prompt,
             cwd=path,
             label=(task.id, "worker"),
-            resume=previous.session_id,
+            resume=self._resumable(previous.session_id),
             append_system_prompt=WORKER_SYSTEM_PROMPT,
         )
-        self._add_cost(task.id, result.cost_usd)
+        self._add_cost(task.id, result.cost_usd, result.usage)
         if result.session_id:
             self.state.update(task.id, session_id=result.session_id)
         if not result.ok:
@@ -307,11 +307,11 @@ class Orchestrator:
             verdict = self.reviewer.review(
                 task, self.worktrees.diff(path), path, self.plan.goal, verification=self._verification_note()
             )
-            self._add_cost(task.id, verdict.cost_usd)
+            self._add_cost(task.id, verdict.cost_usd, verdict.usage)
             if self.worktrees.discard_uncommitted(path):
                 # the reviewer is read-only; anything it changed is thrown away and not trusted
                 verdict = ReviewVerdict(False, "The reviewer modified files, which it must not do.",
-                                        cost_usd=verdict.cost_usd, error=True)
+                                        cost_usd=verdict.cost_usd, error=True, usage=verdict.usage)
             self.state.update(task.id, review_rounds=round_number, review_approved=verdict.approved)
             outcome = "approved" if verdict.approved else ("error" if verdict.error else "changes requested")
             self.log(f"[{task.id}] review {round_number}: {outcome}")
@@ -325,7 +325,7 @@ class Orchestrator:
                 self.state.update(task.id, error=f"review not approved: {verdict.summary}")
                 return False
             self._check_budget("addressing the review")
-            session = self.state.get(task.id).session_id
+            session = self._resumable(self.state.get(task.id).session_id)
             fix = self.agent.run(
                 fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
                 cwd=path,
@@ -333,7 +333,7 @@ class Orchestrator:
                 resume=session,
                 append_system_prompt=WORKER_SYSTEM_PROMPT,
             )
-            self._add_cost(task.id, fix.cost_usd)
+            self._add_cost(task.id, fix.cost_usd, fix.usage)
             if fix.session_id:
                 self.state.update(task.id, session_id=fix.session_id)
             if not fix.ok:
@@ -384,14 +384,15 @@ class Orchestrator:
             state = self.state.get(task.id)
             round_total = state.verify_rounds + 1
             self.state.update(task.id, verify_rounds=round_total)
+            session = self._resumable(state.session_id)
             fix = self.agent.run(
-                verify_fix_prompt(task, command, result, include_task=state.session_id is None),
+                verify_fix_prompt(task, command, result, include_task=session is None),
                 cwd=path,
                 label=(task.id, "verify-fix"),
-                resume=state.session_id,
+                resume=session,
                 append_system_prompt=WORKER_SYSTEM_PROMPT,
             )
-            self._add_cost(task.id, fix.cost_usd)
+            self._add_cost(task.id, fix.cost_usd, fix.usage)
             if fix.session_id:
                 self.state.update(task.id, session_id=fix.session_id)
             if not fix.ok:
@@ -520,8 +521,21 @@ class Orchestrator:
             return None  # already merged (or never published): nothing to stack on
         return dependency_branch, dependency_pr
 
-    def _add_cost(self, task_id: str, cost: float) -> None:
-        self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)
+    def _resumable(self, session_id: str | None) -> str | None:
+        """The session to continue, or None when agent.resume_sessions is off."""
+        return session_id if self.config.agent.resume_sessions else None
+
+    def _add_cost(self, task_id: str, cost: float, usage: Usage | None = None) -> None:
+        current = self.state.get(task_id)
+        changes: dict = {"cost_usd": current.cost_usd + cost}
+        if usage is not None:
+            changes.update(
+                input_tokens=current.input_tokens + usage.input_tokens,
+                output_tokens=current.output_tokens + usage.output_tokens,
+                cache_write_tokens=current.cache_write_tokens + usage.cache_write_tokens,
+                cache_read_tokens=current.cache_read_tokens + usage.cache_read_tokens,
+            )
+        self.state.update(task_id, **changes)
         with self._spent_lock:
             self._run_spent += cost
 

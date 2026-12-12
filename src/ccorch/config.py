@@ -29,6 +29,9 @@ class AgentConfig:
     max_budget_usd: float | None = None
     timeout_seconds: int = 1800
     extra_args: tuple[str, ...] = ()
+    # Fix rounds continue the worker's session (its earlier conversation can come from the prompt
+    # cache). False starts every fix round in a new session, e.g. to measure what resuming saves.
+    resume_sessions: bool = True
 
     def __post_init__(self) -> None:
         if not self.command:
@@ -187,6 +190,7 @@ permission_mode = "acceptEdits"   # see claude --help for --permission-mode
 allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 # max_budget_usd = 5.0    # per agent run
 timeout_seconds = 1800
+resume_sessions = true    # fix rounds continue the worker's session; false starts a new one each time
 
 [git]
 base_branch = "main"
