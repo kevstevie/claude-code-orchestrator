@@ -16,6 +16,7 @@ from .planner import Planner, PlannerOutputError
 from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
 from .runlog import RunRecorder
+from .verify import Verifier
 from .state import StateError, StateStore, TaskStatus
 from .tasks import Plan, PlanError, load_plan, save_plan
 from .worktree import WorktreeError, WorktreeManager
@@ -114,7 +115,8 @@ def build_orchestrator(
 ) -> Orchestrator:
     runner = runner or SubprocessRunner()
     root = root or repo_root(runner)
-    agent = ClaudeAgent(config.agent, runner, recorder=RunRecorder(logs_path(root, config)))
+    recorder = RunRecorder(logs_path(root, config))
+    agent = ClaudeAgent(config.agent, runner, recorder=recorder)
     return Orchestrator(
         config=config,
         plan=plan,
@@ -123,6 +125,7 @@ def build_orchestrator(
         worktrees=WorktreeManager(root, config.git, runner),
         github=GitHubClient(config.github, runner, cwd=root) if config.github.enabled else None,
         reviewer=Reviewer(config.review, agent) if config.review.enabled else None,
+        verifier=Verifier(config.verify, runner, recorder) if config.verify.command else None,
     )
 
 

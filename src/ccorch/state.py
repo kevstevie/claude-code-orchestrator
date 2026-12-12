@@ -45,6 +45,8 @@ class TaskState:
     pr_url: str | None = None
     review_rounds: int = 0
     review_approved: bool | None = None
+    verify_passed: bool | None = None
+    verify_rounds: int = 0
     updated_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:

@@ -13,6 +13,7 @@ from .github import GitHubClient, Ref, issue_body, pr_body
 from .review import Reviewer, ReviewVerdict, format_review_comment
 from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
+from .verify import Verifier, VerifyResult, describe, format_verify_comment, verify_fix_prompt
 from .worktree import WorktreeManager
 
 Logger = Callable[[str], None]
@@ -46,6 +47,7 @@ class Orchestrator:
         github: GitHubClient | None = None,
         reviewer: Reviewer | None = None,
         log: Logger = print,
+        verifier: Verifier | None = None,
     ):
         self.config = config
         self.plan = plan
@@ -55,6 +57,7 @@ class Orchestrator:
         self.github = github
         self.reviewer = reviewer
         self.log = log
+        self.verifier = verifier
 
     # -- public API ---------------------------------------------------------
     def run(self, only: Sequence[str] | None = None) -> RunSummary:
@@ -181,6 +184,8 @@ class Orchestrator:
             worktree=str(path),
             start_commit=self.worktrees.start_commit(task.id),
             attempts=previous.attempts + 1,
+            verify_passed=None,
+            verify_rounds=0,
         )
         if self.github and previous.issue_number is None:
             issue = self.github.find_task_issue(task.id) or self.github.create_issue(
@@ -197,8 +202,15 @@ class Orchestrator:
             summary = previous.summary or ""
         else:
             summary = self._run_agent(task, path, previous)
+        verified = self._verify_loop(task, path)
         if self.github:
+            # a failed verification is still published, so a person can see the work in the PR
             self._publish(task, path, summary)
+        if verified is not None:
+            self._comment(task, self._verify_comment(verified))
+            if not verified.ok:
+                self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
+                return
         if self.reviewer:
             if not self._review_loop(task, path):
                 self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
@@ -241,7 +253,9 @@ class Orchestrator:
         round_number = 0
         while True:
             round_number += 1
-            verdict = self.reviewer.review(task, self.worktrees.diff(path), path, self.plan.goal)
+            verdict = self.reviewer.review(
+                task, self.worktrees.diff(path), path, self.plan.goal, verification=self._verification_note()
+            )
             self._add_cost(task.id, verdict.cost_usd)
             if self.worktrees.discard_uncommitted(path):
                 # the reviewer is read-only; anything it changed is thrown away and not trusted
@@ -278,8 +292,67 @@ class Orchestrator:
                 self.state.update(task.id, error="the agent changed nothing in response to the review")
                 return False
             self.state.update(task.id, commit=self.worktrees.head(path))
+            verified = self._verify_loop(task, path)
             if self.github:
                 self.worktrees.push(path, task.id)
+            if verified is not None and not verified.ok:
+                self._comment(task, self._verify_comment(verified))
+                return False
+
+    # -- verification -------------------------------------------------------
+    def _verify_loop(self, task: Task, path: Path) -> VerifyResult | None:
+        """Run the verify command and let the worker fix failures, up to verify.max_fix_rounds.
+
+        Returns the last result (None when no command is configured). On failure the task error
+        says why; the caller decides what that means for the task.
+        """
+        if self.verifier is None:
+            return None
+        command = self.verifier.command_text
+        max_rounds = self.config.verify.max_fix_rounds
+        fixes = 0
+        while True:
+            result = self.verifier.run(task.id, path)
+            if self.worktrees.discard_uncommitted(path):
+                # files the command wrote (reports, caches) must not end up in the next commit
+                self.log(f"[{task.id}] discarded files left by the verify command")
+            self.state.update(task.id, verify_passed=result.ok)
+            self.log(f"[{task.id}] verify: {describe(result, command)}")
+            if result.ok:
+                return result
+            if result.could_not_start or fixes >= max_rounds:
+                self.state.update(task.id, error=f"verification failed: {describe(result, command)}")
+                return result
+            fixes += 1
+            state = self.state.get(task.id)
+            self.state.update(task.id, verify_rounds=state.verify_rounds + 1)
+            fix = self.agent.run(
+                verify_fix_prompt(task, command, result, include_task=state.session_id is None),
+                cwd=path,
+                label=(task.id, "verify-fix"),
+                resume=state.session_id,
+                append_system_prompt=WORKER_SYSTEM_PROMPT,
+            )
+            self._add_cost(task.id, fix.cost_usd)
+            if fix.session_id:
+                self.state.update(task.id, session_id=fix.session_id)
+            if not fix.ok:
+                raise TaskFailed(f"agent failed while fixing the verification: {fix.error}")
+            before = self.worktrees.head(path)
+            self.worktrees.commit_all(path, f"Fix verification for {task.id} (round {fixes})")
+            if self.worktrees.head(path) == before:
+                self.state.update(task.id, error="the agent changed nothing to fix the failing verification")
+                return result
+            self.state.update(task.id, commit=self.worktrees.head(path))
+
+    def _verify_comment(self, result: VerifyResult) -> str:
+        assert self.verifier is not None
+        return format_verify_comment(result, self.verifier.command_text, self.config.verify.max_fix_rounds)
+
+    def _verification_note(self) -> str:
+        if self.verifier is None:
+            return ""
+        return f"`{self.verifier.command_text}` passed in this branch's working directory."
 
     def _mark_ready(self, task: Task) -> None:
         """Mark an approved draft PR ready for review, when configured. Best effort."""
