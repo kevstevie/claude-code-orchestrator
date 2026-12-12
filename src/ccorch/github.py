@@ -71,10 +71,12 @@ class GitHubClient:
                 return Ref(number=int(item["number"]), url=item["url"])
         return None
 
-    def find_open_pr(self, branch: str, base: str) -> Ref | None:
-        items = self._json(
-            ["pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", "number,url"]
-        )
+    def find_open_pr(self, branch: str, base: str | None = None) -> Ref | None:
+        """The open PR from `branch` (into `base`, or into any branch when base is None)."""
+        args = ["pr", "list", "--head", branch, "--state", "open", "--json", "number,url"]
+        if base is not None:
+            args += ["--base", base]
+        items = self._json(args)
         if items:
             return Ref(number=int(items[0]["number"]), url=items[0]["url"])
         return None
@@ -123,12 +125,34 @@ def issue_body(task: Task, goal: str = "") -> str:
     return "\n".join(lines)
 
 
-def pr_body(task: Task, summary: str, issue_number: int | None, dependency_prs: Sequence[int] = ()) -> str:
+def pr_body(
+    task: Task,
+    summary: str,
+    issue_number: int | None,
+    dependency_prs: Sequence[int] = (),
+    stacked_on: str | None = None,
+) -> str:
     lines = [task_marker(task.id)]
     if issue_number:
         lines += [f"Closes #{issue_number}", ""]
     if dependency_prs:
-        lines += ["Builds on " + ", ".join(f"#{n}" for n in dependency_prs) + " (merge those first).", ""]
+        deps = ", ".join(f"#{n}" for n in dependency_prs)
+        if stacked_on:
+            lines += [
+                f"Builds on {deps}. This PR targets `{stacked_on}`, so its diff shows only this task's "
+                f"changes. Merge {deps} first; once that branch is merged and deleted, GitHub moves this "
+                "PR to the base branch (otherwise change the base by hand before merging).",
+                "",
+                "- Merge this PR into the default branch only: `Closes` links do nothing on other branches.",
+                f"- If {deps} is squash-merged, this PR may show its commits again or conflict until "
+                "it is updated from the base branch.",
+                "",
+            ]
+        else:
+            lines += [
+                f"Builds on {deps} (merge those first). Until then this PR's diff also contains their changes.",
+                "",
+            ]
     lines += ["## Summary from the agent", "", summary.strip() or "_No summary._"]
     lines += ["", f"_Task `{task.id}` implemented by a Claude Code agent via claude-code-orchestrator._"]
     return "\n".join(lines)
