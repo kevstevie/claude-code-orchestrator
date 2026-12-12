@@ -81,6 +81,7 @@ ccorch show plan.json               # 검증하고 실행 순서 출력
 ccorch run plan.json --dry-run      # 무엇을 실행할지만 확인
 ccorch run plan.json                # 실행
 ccorch status                       # 작업별 상태와 비용
+ccorch eval check bench/            # 평가용 벤치마크 케이스가 공정한지 확인 (claude 없이)
 ```
 
 계획은 직접 써도 됩니다. [`examples/plan.toml`](examples/plan.toml)을 참고하세요.

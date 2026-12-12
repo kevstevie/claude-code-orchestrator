@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
+import tempfile
 from pathlib import Path
 from typing import Sequence
 
 from . import __version__
 from .agent import ClaudeAgent, Usage
+from .bench import BenchCase, BenchError, CaseCheck, check_case, load_bench
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
@@ -80,6 +83,16 @@ def build_parser() -> argparse.ArgumentParser:
     clean.add_argument("--force", action="store_true", help="also remove worktrees with uncommitted changes")
     clean.add_argument("--dry-run", action="store_true", help="only print what would be removed")
     clean.set_defaults(func=cmd_clean)
+
+    evaluate = sub.add_parser("eval", help="measure the harness against a benchmark of cases with hidden tests")
+    eval_sub = evaluate.add_subparsers(dest="eval_command", required=True)
+    check = eval_sub.add_parser(
+        "check", help="check benchmark cases without claude: the hidden check fails at the start "
+                      "and passes with the reference solution"
+    )
+    check.add_argument("bench", help="a case directory, or a directory of cases")
+    check.add_argument("--keep", metavar="DIR", help="build the checkouts in DIR and keep them (default: a temp dir)")
+    check.set_defaults(func=cmd_eval_check)
     return parser
 
 
@@ -355,6 +368,43 @@ def _clean_one(s, worktrees: WorktreeManager, store: StateStore, root: Path, arg
     store.update(s.id, worktree=None)
     print(f"removed {label}{also}")
     return "removed"
+
+
+def cmd_eval_check(args: argparse.Namespace) -> int:
+    runner = SubprocessRunner()
+    try:
+        cases = load_bench(args.bench)
+    except BenchError as exc:
+        print(f"bench error: {exc}", file=sys.stderr)
+        return 2
+    if args.keep:
+        workdir = Path(args.keep)
+        if workdir.exists() and (not workdir.is_dir() or any(workdir.iterdir())):
+            print(f"{workdir} is not an empty directory; pick a new one for --keep", file=sys.stderr)
+            return 2
+        workdir.mkdir(parents=True, exist_ok=True)
+        return _check_cases(cases, workdir, runner)
+    with tempfile.TemporaryDirectory(prefix="ccorch-eval-check-") as tmp:
+        return _check_cases(cases, Path(tmp), runner)
+
+
+def _check_cases(cases: list[BenchCase], workdir: Path, runner: CommandRunner) -> int:
+    counts = {"ok": 0, "unverified": 0, "NOT OK": 0}
+    for case in cases:
+        try:
+            report = check_case(case, workdir, runner)
+        except (BenchError, OSError, shutil.Error) as exc:
+            report = CaseCheck(case.id, problems=[str(exc)])
+        counts[report.status] += 1
+        print(f"{case.id}: {report.status}")
+        for line in report.problems:
+            print(f"  problem: {line}")
+        for line in report.warnings:
+            print(f"  warning: {line}")
+        for line in report.notes:
+            print(f"  {line}")
+    print(f"\n{counts['ok']} ok, {counts['unverified']} unverified (no solution), {counts['NOT OK']} not ok")
+    return 1 if counts["NOT OK"] else 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
