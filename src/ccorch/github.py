@@ -143,6 +143,10 @@ def pr_body(
                 f"changes. Merge {deps} first; once that branch is merged and deleted, GitHub moves this "
                 "PR to the base branch (otherwise change the base by hand before merging).",
                 "",
+                "- Merge this PR into the default branch only: `Closes` links do nothing on other branches.",
+                f"- If {deps} is squash-merged, this PR may show its commits again or conflict until "
+                "it is updated from the base branch.",
+                "",
             ]
         else:
             lines += [

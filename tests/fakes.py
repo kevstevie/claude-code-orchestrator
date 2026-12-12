@@ -105,7 +105,7 @@ class FakeGh:
             base = _opt(args, "--base") if "--base" in args else None
             items = [{"number": n, "url": f"https://github.com/o/r/pull/{n}"}
                      for n, pr in self.prs.items()
-                     if pr["head"] == head and pr["open"] and base in (None, pr["base"])]
+                     if pr["head"] == head and pr["open"] and (base is None or pr["base"] == base)]
             return CommandResult(args, 0, json.dumps(items), "")
         if (kind, action) == ("label", "create"):
             self.labels.append(args[3])

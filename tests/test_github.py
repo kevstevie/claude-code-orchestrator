@@ -210,3 +210,24 @@ def test_pr_with_several_dependencies_targets_the_base_branch(repo, remote):
     assert orch.run().ok
     pr_c = gh.prs[orch.state.get("c").pr_number]
     assert pr_c["base"] == "main" and "also contains" in pr_c["body"]
+
+
+def test_chains_stack_and_reruns_reuse_stacked_prs(repo, remote):
+    gh = FakeGh(FakeClaude(SubprocessRunner()))
+    tasks = [
+        {"id": "a", "title": "A", "prompt": "do a"},
+        {"id": "b", "title": "B", "prompt": "do b", "depends_on": ["a"]},
+        {"id": "c", "title": "C", "prompt": "do c", "depends_on": ["b"]},
+    ]
+    orch = build_plan_orchestrator(repo, gh, tasks)
+    assert orch.run().ok
+    b, c = orch.state.get("b"), orch.state.get("c")
+    assert gh.prs[b.pr_number]["base"] == "ccorch/a"
+    assert gh.prs[c.pr_number]["base"] == "ccorch/b"
+    assert f"#{b.pr_number}" in gh.prs[c.pr_number]["body"]
+
+    # state lost: the rerun finds the stacked PR instead of opening a duplicate
+    (repo / ".ccorch" / "state.json").unlink()
+    orch = build_plan_orchestrator(repo, gh, tasks)
+    assert orch.run().ok
+    assert len(gh.prs) == 3 and orch.state.get("c").pr_number == c.pr_number
