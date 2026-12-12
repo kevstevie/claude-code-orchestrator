@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import shlex
 import shutil
 import sys
 import tempfile
@@ -485,7 +486,7 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
     passed = sum(r.passed for r in results)
     broken = sum(1 for r in results if r.infra_error)
     print(f"\n{passed} of {len(results)} trial(s) passed; results appended to {out}")
-    print(f"summarize with: ccorch eval report {out} --run-id {run_id}")
+    print(f"summarize with: ccorch eval report {shlex.quote(str(out))} --run-id {run_id}")
     if broken:
         print(f"{broken} trial(s) broke for reasons outside the agents (infra_error); "
               "they say nothing about the conditions", file=sys.stderr)
@@ -495,14 +496,15 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
 
 def cmd_eval_report(args: argparse.Namespace) -> int:
     try:
-        rows = load_results(args.results, run_id=args.run_id)
+        notes: list[str] = []
+        rows = load_results(args.results, run_id=args.run_id, warnings=notes)
     except ResultsError as exc:
         print(f"results error: {exc}", file=sys.stderr)
         return 2
     if not rows:
         print("no results to report" + (f" for run {args.run_id}" if args.run_id else ""), file=sys.stderr)
         return 2
-    report = build_report(rows, baseline=args.baseline)
+    report = build_report(rows, baseline=args.baseline, warnings=notes)
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
     else:

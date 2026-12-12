@@ -38,6 +38,7 @@ def test_summaries_by_condition_and_case():
     assert list(report["conditions"]) == ["baseline", "harness"]
     assert base["n"] == 12 and base["pass_rate"] == 0.5 and harness["pass_rate"] == 1.0
     assert base["mean_cost_usd"] == 1.0 and base["cost_per_pass_usd"] == 2.0 and harness["cost_per_pass_usd"] == 2.0
+    assert base["broken"] == 0 and base["unpaired"] == 0
     assert base["cache_hit_ratio"] == 0.7 and base["mean_claude_runs"] == 1.0
     assert report["cases"]["a"]["baseline"]["n"] == 6
     assert base["pass_rate_all_work"] == 0.5  # old rows without the field fall back to passed
@@ -63,6 +64,49 @@ def test_only_matching_trials_are_paired():
     assert comp["pairs"] == 2 and comp["diffs"]["pass_rate"]["mean"] == 0.0
 
 
+def test_unpaired_and_broken_trials_are_counted_per_condition():
+    rows = []
+    for t in range(1, 5):
+        hard = t > 2
+        rows.append(row("a", "baseline", t, passed=not hard))
+        rows.append(row("a", "harness", t, passed=True, infra_error="OSError: boom" if hard else None))
+    report = build_report(rows)
+    base, harness = report["conditions"]["baseline"], report["conditions"]["harness"]
+    assert harness["n"] == 2 and harness["broken"] == 2 and base["unpaired"] == 2 and harness["unpaired"] == 0
+    assert report["comparisons"][0]["diffs"]["pass_rate"]["mean"] == 0.0  # only the paired trials
+    assert any("baseline: 2 trial(s) have no partner" in w for w in report["warnings"])
+
+
+def test_duplicate_rows_are_left_out_once():
+    report = build_report(sample() + sample())
+    assert report["trials"] == 24 and report["conditions"]["baseline"]["n"] == 12
+    assert any(w.startswith("24 duplicate row(s)") for w in report["warnings"])
+
+
+def test_few_cases_and_several_runs_are_warned_about():
+    rows = [row("a", c, t, True, run=r) for r in ("r1", "r2") for t in range(1, 7) for c in ("baseline", "harness")]
+    warnings = build_report(rows)["warnings"]
+    assert any("only 1 case(s)" in w for w in warnings) and any("from 2 runs" in w for w in warnings)
+    assert "runs: r1, r2" in render_markdown(build_report(rows))
+
+
+def test_an_all_broken_file_reports_without_crashing():
+    rows = [row("a", c, 1, False, infra_error="x") for c in ("baseline", "harness")]
+    report = build_report(rows)
+    assert report["conditions"]["baseline"]["broken"] == 1 and report["comparisons"] == []
+    assert "| baseline | 0 | 1 | - |" in render_markdown(report)
+
+
+def test_per_case_tables_put_the_baseline_first():
+    rows = [row("a", "harness", 1, True), row("a", "baseline", 1, True)]
+    assert list(build_report(rows)["cases"]["a"]) == ["baseline", "harness"]
+
+
+def test_pipes_in_names_are_escaped():
+    text = render_markdown(build_report([row("a|b", "baseline", 1, True)]))
+    assert "### a\\|b" in text and "| baseline |" in text
+
+
 def test_broken_trials_are_left_out_and_warned_about():
     rows = sample() + [row("a", "harness", 9, False, infra_error="OSError: disk full", cost=5.0)]
     report = build_report(rows)
@@ -78,11 +122,15 @@ def test_warnings_for_few_pairs_mixed_models_and_no_baseline():
     assert no_base["comparisons"] == [] and any("nothing to compare" in w for w in no_base["warnings"])
 
 
-def test_bad_numbers_count_as_zero():
-    report = build_report([row("a", "baseline", 1, True, cost=None, seconds="x", cache_read_tokens=True)])
+def test_missing_numbers_are_left_out_of_the_means():
+    rows = [row("a", "baseline", 1, True, cost=None, seconds="x", cache_read_tokens=True),
+            row("a", "baseline", 2, "false", cost=3.0, seconds=30)]
+    report = build_report(rows)
     s = report["conditions"]["baseline"]
-    assert s["mean_cost_usd"] == 0 and s["mean_seconds"] == 0 and s["cost_per_pass_usd"] == 0
-    assert s["cache_hit_ratio"] == 0
+    assert s["mean_cost_usd"] == 3.0 and s["mean_seconds"] == 30 and s["cost_per_pass_usd"] is None
+    assert s["pass_rate"] == 0.5  # only a real true is a pass
+    assert s["cache_hit_ratio"] == pytest.approx(70 / 130)  # a non-number token count is 0
+    assert any("2 cost or time value(s) are missing" in w for w in report["warnings"])
 
 
 def test_load_results(tmp_path):
@@ -92,18 +140,33 @@ def test_load_results(tmp_path):
     (tmp_path / "bad.jsonl").write_text('{"case": "a"}\n')
     with pytest.raises(ResultsError, match="bad.jsonl:1"):
         load_results([tmp_path / "bad.jsonl"])
-    (tmp_path / "junk.jsonl").write_text("not json\n")
+    (tmp_path / "junk.jsonl").write_text("not json\n" + json.dumps(row("a", "baseline", 1, True)) + "\n")
     with pytest.raises(ResultsError, match="junk.jsonl:1: not a JSON line"):
         load_results([tmp_path / "junk.jsonl"])
     with pytest.raises(ResultsError, match="cannot read"):
         load_results([tmp_path / "missing.jsonl"])
+    (tmp_path / "bin.jsonl").write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(ResultsError, match="cannot read"):
+        load_results([tmp_path / "bin.jsonl"])
+    (tmp_path / "types.jsonl").write_text(json.dumps(row("a", ["x"], 1, True)) + "\n")
+    with pytest.raises(ResultsError, match="must be strings"):
+        load_results([tmp_path / "types.jsonl"])
+    cut = tmp_path / "cut.jsonl"
+    cut.write_text(json.dumps(row("a", "baseline", 1, True)) + "\n" + '{"case": "a", "cond')
+    notes = []
+    assert len(load_results([cut], warnings=notes)) == 1 and "cut-off last line" in notes[0]
+    middle = tmp_path / "middle.jsonl"
+    middle.write_text('{"case": "a", "cond\n' + json.dumps(row("a", "baseline", 1, True)) + "\n")
+    with pytest.raises(ResultsError, match="middle.jsonl:1"):
+        load_results([middle])
 
 
 def test_markdown():
     text = render_markdown(build_report(sample()))
-    assert "| baseline | 12 | 50% | 50% | 0% | $1.00 | 60s | 1.0 | 70% | $2.00 |" in text
+    assert "| baseline | 12 | 0 | 50% | 50% | 0% | $1.00 | 60s | 1.0 | 70% | $2.00 |" in text
     assert "| harness | 12 | 2 | +50 pts (" in text and "| +$1.00 (+$1.00 to +$1.00) | +30s" in text
-    assert "### a" in text and "## Warnings" not in text
+    assert "### a" in text and "runs: r1" in text
+    assert "## Warnings" in text and "only 2 case(s)" in text
 
 
 def test_cli_report(tmp_path, capsys):
