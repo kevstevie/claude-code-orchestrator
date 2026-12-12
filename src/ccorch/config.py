@@ -67,6 +67,12 @@ class ReviewConfig:
 
 
 @dataclass(frozen=True)
+class PlannerConfig:
+    max_tasks: int = 8
+    allowed_tools: tuple[str, ...] = ("Read", "Glob", "Grep")
+
+
+@dataclass(frozen=True)
 class Config:
     max_parallel: int = 2
     state_dir: str = ".ccorch"
@@ -74,12 +80,15 @@ class Config:
     git: GitConfig = field(default_factory=GitConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
     review: ReviewConfig = field(default_factory=ReviewConfig)
+    planner: PlannerConfig = field(default_factory=PlannerConfig)
 
     def __post_init__(self) -> None:
         if self.max_parallel < 1:
             raise ConfigError("max_parallel must be >= 1")
         if self.review.max_fix_rounds < 0:
             raise ConfigError("review.max_fix_rounds must be >= 0")
+        if self.planner.max_tasks < 1:
+            raise ConfigError("planner.max_tasks must be >= 1")
 
 
 def load_config(path: Path | str | None = None) -> Config:
@@ -172,5 +181,9 @@ draft = true
 [review]
 enabled = true            # a second, read-only Claude Code run reviews each diff
 max_fix_rounds = 2        # times the worker may address review comments
+allowed_tools = ["Read", "Glob", "Grep"]
+
+[planner]                 # `ccorch plan` asks a read-only run to split a goal into tasks
+max_tasks = 8
 allowed_tools = ["Read", "Glob", "Grep"]
 """

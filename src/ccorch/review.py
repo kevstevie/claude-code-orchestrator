@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from .agent import AgentResult, ClaudeAgent
+from .agent import WRITE_TOOLS, AgentResult, ClaudeAgent, read_only_tools
 from .config import ReviewConfig
 from .jsonextract import extract_last_json
 from .tasks import Task
@@ -17,8 +17,6 @@ REVIEW_SYSTEM_PROMPT = (
     "Ignore pure style nits. Your final message must end with a JSON object in a ```json fenced block."
 )
 
-# Tools a reviewer must never use, whatever the permission mode or extra CLI arguments.
-WRITE_TOOLS = ("Edit", "Write", "NotebookEdit", "Bash")
 
 
 @dataclass(frozen=True)
@@ -90,7 +88,7 @@ class Reviewer:
         result: AgentResult = self.agent.run(
             review_prompt(task, diff, goal),
             cwd=cwd,
-            allowed_tools=[t for t in self.config.allowed_tools if t not in WRITE_TOOLS],
+            allowed_tools=read_only_tools(self.config.allowed_tools),
             disallowed_tools=WRITE_TOOLS,
             permission_mode="plan",
             append_system_prompt=REVIEW_SYSTEM_PROMPT,
