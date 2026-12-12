@@ -198,8 +198,13 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(
         f"succeeded: {len(summary.succeeded)}  failed: {len(summary.failed)}  "
         f"skipped: {len(summary.skipped)}  needs human: {len(summary.needs_human)}  "
-        f"cost: ${summary.cost_usd:.2f}"
+        f"cost: ${summary.cost_usd:.2f} (this run: ${summary.run_cost_usd:.2f})"
     )
+    if summary.budget_reached and summary.not_run:
+        print(f"budget reached: max_total_cost_usd = {config.max_total_cost_usd:.2f}; "
+              f"not finished: {', '.join(summary.not_run)}. Run `ccorch run` again to continue with a new budget.")
+    elif summary.budget_reached:
+        print(f"budget reached: max_total_cost_usd = {config.max_total_cost_usd:.2f}, but every task had finished.")
     return 0 if summary.ok else 1
 
 

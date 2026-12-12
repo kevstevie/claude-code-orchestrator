@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -25,15 +26,22 @@ class RunSummary:
     failed: list[str] = field(default_factory=list)
     skipped: list[str] = field(default_factory=list)
     needs_human: list[str] = field(default_factory=list)
-    cost_usd: float = 0.0
+    not_run: list[str] = field(default_factory=list)  # still pending, e.g. after the budget ran out
+    cost_usd: float = 0.0  # recorded cost of the selected tasks, including earlier runs
+    run_cost_usd: float = 0.0  # spent by this run
+    budget_reached: bool = False
 
     @property
     def ok(self) -> bool:
-        return not (self.failed or self.skipped or self.needs_human)
+        return not (self.failed or self.skipped or self.needs_human or self.not_run)
 
 
 class TaskFailed(Exception):
     pass
+
+
+class BudgetReached(Exception):
+    """The run's max_total_cost_usd is spent; the task stops before its next paid step."""
 
 
 class Orchestrator:
@@ -61,6 +69,8 @@ class Orchestrator:
         # per task: untracked files the verify command produced, kept out of later commits
         self._artifacts: dict[str, set[str]] = {}
         self._verify_reasons: dict[str, str] = {}  # per task: why verification stopped
+        self._run_spent = 0.0  # what this run has spent, added up as costs come in
+        self._spent_lock = threading.Lock()
 
     # -- public API ---------------------------------------------------------
     def run(self, only: Sequence[str] | None = None) -> RunSummary:
@@ -76,15 +86,26 @@ class Orchestrator:
         if self.github:
             self.github.ensure_labels()
         self._reset_interrupted(selected, explicit)
+        with self._spent_lock:
+            self._run_spent = 0.0
 
         in_flight: dict[Future, str] = {}
+        announced = False
         with ThreadPoolExecutor(max_workers=self.config.max_parallel) as pool:
             while True:
                 self._skip_blocked(selected)
                 done_ids = {s.id for s in self.state.all() if s.status == TaskStatus.SUCCEEDED}
                 finished_ids = {s.id for s in self.state.all() if s.status.finished}
                 busy = set(in_flight.values())
-                for task in self.plan.ready_tasks(done=done_ids, excluded=finished_ids | busy):
+                if self.budget_reached():
+                    if not announced:
+                        announced = True
+                        self.log(f"budget reached: ${self.run_cost():.2f} of ${self.config.max_total_cost_usd:.2f} "
+                                 "spent; no new tasks will start")
+                    if not in_flight:
+                        break
+                ready = [] if self.budget_reached() else self.plan.ready_tasks(done=done_ids, excluded=finished_ids | busy)
+                for task in ready:
                     if task.id not in selected or len(in_flight) >= self.config.max_parallel:
                         continue
                     self.state.update(task.id, status=TaskStatus.RUNNING)
@@ -99,8 +120,24 @@ class Orchestrator:
                     self.log(f"[{task_id}] {status.value}")
         return self.summary(selected)
 
+    # -- budget -------------------------------------------------------------
+    def run_cost(self) -> float:
+        """What the current (or last) run has spent, all tasks together."""
+        with self._spent_lock:
+            return self._run_spent
+
+    def budget_reached(self) -> bool:
+        limit = self.config.max_total_cost_usd
+        # a cent-level tolerance keeps float sums like 0.01 + 0.02 from missing a cap of 0.03
+        return limit is not None and self.run_cost() >= limit - 1e-9
+
+    def _check_budget(self, step: str) -> None:
+        if self.budget_reached():
+            raise BudgetReached(f"stopped before {step}: the run budget of ${self.config.max_total_cost_usd:.2f} "
+                                f"was reached (${self.run_cost():.2f} spent)")
+
     def summary(self, selected: set[str] | None = None) -> RunSummary:
-        result = RunSummary()
+        result = RunSummary(run_cost_usd=self.run_cost(), budget_reached=self.budget_reached())
         for s in self.state.all():
             if selected is not None and s.id not in selected:
                 continue
@@ -110,6 +147,7 @@ class Orchestrator:
                 TaskStatus.FAILED: result.failed,
                 TaskStatus.SKIPPED: result.skipped,
                 TaskStatus.NEEDS_HUMAN: result.needs_human,
+                TaskStatus.PENDING: result.not_run,
             }.get(s.status)
             if bucket is not None:
                 bucket.append(s.id)
@@ -168,6 +206,10 @@ class Orchestrator:
     def _execute_safely(self, task: Task) -> None:
         try:
             self._execute(task)
+        except BudgetReached as exc:
+            # committed work is kept; the next `ccorch run` resumes after it
+            self.state.update(task.id, status=TaskStatus.PENDING, error=str(exc))
+            self.log(f"[{task.id}] {exc}")
         except Exception as exc:  # noqa: BLE001 - any failure is recorded on the task
             self.state.update(task.id, status=TaskStatus.FAILED, error=str(exc)[-2000:])
 
@@ -207,8 +249,8 @@ class Orchestrator:
             summary = self._run_agent(task, path, previous)
         try:
             verified = self._verify_loop(task, path)
-        except TaskFailed:
-            if self.github:  # still show the work (and any fix commits) in a PR
+        except (TaskFailed, BudgetReached):
+            if self.github:  # still show the work (and any fix commits) in a PR; publishing is free
                 self._best_effort(task, "publish", lambda: self._publish(task, path, summary))
             raise
         if self.github:
@@ -261,6 +303,7 @@ class Orchestrator:
         round_number = 0
         while True:
             round_number += 1
+            self._check_budget("the review")
             verdict = self.reviewer.review(
                 task, self.worktrees.diff(path), path, self.plan.goal, verification=self._verification_note()
             )
@@ -281,6 +324,7 @@ class Orchestrator:
             if round_number > max_rounds:
                 self.state.update(task.id, error=f"review not approved: {verdict.summary}")
                 return False
+            self._check_budget("addressing the review")
             session = self.state.get(task.id).session_id
             fix = self.agent.run(
                 fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
@@ -335,6 +379,7 @@ class Orchestrator:
                 return self._verify_stop(
                     task, result, f"The worker could not make it pass within {max_rounds} fix round(s)."
                 )
+            self._check_budget("fixing the verification")
             fixes += 1
             state = self.state.get(task.id)
             round_total = state.verify_rounds + 1
@@ -477,6 +522,8 @@ class Orchestrator:
 
     def _add_cost(self, task_id: str, cost: float) -> None:
         self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)
+        with self._spent_lock:
+            self._run_spent += cost
 
 
 def retry_note(error: str | None) -> str:
