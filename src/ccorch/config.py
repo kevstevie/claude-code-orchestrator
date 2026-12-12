@@ -68,6 +68,13 @@ class ReviewConfig:
 
 
 @dataclass(frozen=True)
+class VerifyConfig:
+    command: tuple[str, ...] = ()
+    max_fix_rounds: int = 2
+    timeout_seconds: int = 900
+
+
+@dataclass(frozen=True)
 class PlannerConfig:
     max_tasks: int = 8
     allowed_tools: tuple[str, ...] = ("Read", "Glob", "Grep")
@@ -82,6 +89,7 @@ class Config:
     github: GitHubConfig = field(default_factory=GitHubConfig)
     review: ReviewConfig = field(default_factory=ReviewConfig)
     planner: PlannerConfig = field(default_factory=PlannerConfig)
+    verify: VerifyConfig = field(default_factory=VerifyConfig)
 
     def __post_init__(self) -> None:
         if self.max_parallel < 1:
@@ -90,6 +98,12 @@ class Config:
             raise ConfigError("review.max_fix_rounds must be >= 0")
         if self.planner.max_tasks < 1:
             raise ConfigError("planner.max_tasks must be >= 1")
+        if self.verify.max_fix_rounds < 0:
+            raise ConfigError("verify.max_fix_rounds must be >= 0")
+        if self.verify.timeout_seconds < 1:
+            raise ConfigError("verify.timeout_seconds must be >= 1")
+        if any(not part for part in self.verify.command):
+            raise ConfigError("verify.command must not contain empty strings")
 
 
 def load_config(path: Path | str | None = None) -> Config:
@@ -188,4 +202,9 @@ allowed_tools = ["Read", "Glob", "Grep"]
 [planner]                 # `ccorch plan` asks a read-only run to split a goal into tasks
 max_tasks = 8
 allowed_tools = ["Read", "Glob", "Grep"]
+
+[verify]                  # a command that must pass in the task's worktree before review
+command = []              # e.g. ["python3", "-m", "pytest", "-q"]; empty = no verification
+max_fix_rounds = 2        # times the worker may fix a failing verification
+timeout_seconds = 900
 """

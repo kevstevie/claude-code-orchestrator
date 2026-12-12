@@ -30,7 +30,7 @@ class ReviewVerdict:
     error: bool = False
 
 
-def review_prompt(task: Task, diff: str, goal: str = "") -> str:
+def review_prompt(task: Task, diff: str, goal: str = "", verification: str = "") -> str:
     truncated = len(diff) > MAX_DIFF_CHARS
     shown = diff[:MAX_DIFF_CHARS]
     lines = [f"You are reviewing the changes made for task {task.id}: {task.title}."]
@@ -39,6 +39,8 @@ def review_prompt(task: Task, diff: str, goal: str = "") -> str:
     lines += ["", "Task description:", task.prompt]
     if task.acceptance:
         lines += ["", "Acceptance criteria:"] + [f"- {a}" for a in task.acceptance]
+    if verification:
+        lines += ["", f"Automated verification: {verification} You cannot run commands; judge the code."]
     lines += [
         "",
         "The diff against the base branch is below"
@@ -84,9 +86,9 @@ class Reviewer:
         self.config = config
         self.agent = agent
 
-    def review(self, task: Task, diff: str, cwd: Path, goal: str = "") -> ReviewVerdict:
+    def review(self, task: Task, diff: str, cwd: Path, goal: str = "", verification: str = "") -> ReviewVerdict:
         result: AgentResult = self.agent.run(
-            review_prompt(task, diff, goal),
+            review_prompt(task, diff, goal, verification),
             cwd=cwd,
             label=(task.id, "review"),
             allowed_tools=read_only_tools(self.config.allowed_tools),

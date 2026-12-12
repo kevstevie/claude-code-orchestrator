@@ -183,6 +183,23 @@ class WorktreeManager:
     def has_changes(self, path: Path) -> bool:
         return bool(self._git(["status", "--porcelain"], cwd=path).stdout.strip())
 
+    def changed_paths(self, path: Path) -> list[str]:
+        """Paths with uncommitted changes, untracked files included (ignored files are not)."""
+        out = self._git(["status", "--porcelain", "-z", "--untracked-files=all"], cwd=path).stdout
+        entries = [e for e in out.split("\0") if e]
+        paths, skip = [], False
+        for entry in entries:
+            if skip:  # second path of a rename/copy entry
+                skip = False
+                continue
+            paths.append(entry[3:])
+            skip = entry[0] in "RC"
+        return paths
+
+    def untracked(self, path: Path) -> set[str]:
+        out = self._git(["ls-files", "-z", "--others", "--exclude-standard"], cwd=path).stdout
+        return {p for p in out.split("\0") if p}
+
     def discard_uncommitted(self, path: Path) -> bool:
         """Drop uncommitted edits (e.g. left by an agent that crashed). Returns True if any existed."""
         if not self.has_changes(path):

@@ -16,11 +16,14 @@ ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_par
        이전 시도가 푸시한 브랜치가 로컬에 없으면 원격에서 복원)
     2. [github] 이슈 생성 (이미 있으면 재사용)
     3. 작업 에이전트 실행: claude -p (편집 권한)
-    4. 변경 사항 커밋, [github] 푸시와 PR 생성 ("Closes #이슈").
+    4. 변경 사항 커밋
+    5. [verify] 검증 명령 실행 (예: pytest). 실패하면 출력 끝부분을 작업 에이전트에게 보내
+       같은 세션에서 고치게 함 → 다시 검증 (verify.max_fix_rounds까지, 그래도 실패하면 needs_human)
+    6. [github] 푸시와 PR 생성 ("Closes #이슈"), 검증 결과를 PR 코멘트로 남김.
        선행 작업이 하나이고 그 PR이 열려 있으면 선행 브랜치를 base로 쌓아서 이 작업의 변경만 보이게 함
-    5. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
-       변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 리뷰
-       (max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
+    7. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
+       변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 검증 → 다시 리뷰
+       (review.max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
 ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
 ```
 
@@ -30,7 +33,8 @@ ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
 ## 실행 기록
 
 claude를 실행할 때마다 `.ccorch/logs/<작업 id>/<번호>-<종류>.json`에 기록이 남습니다.
-종류는 `worker`(작업 실행과 재시도), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
+종류는 `worker`(작업 실행과 재시도), `verify`(검증 명령), `verify-fix`(검증 수정), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
+`verify` 기록에는 프롬프트 대신 명령, 종료 코드, 출력 끝부분이 들어 있습니다.
 파일에는 보낸 프롬프트, 마지막 응답, 오류, 종료 코드, 비용, 세션 id, 걸린 시간, 실행 위치, claude 인자,
 claude가 돌려준 JSON 나머지(`raw`)와 stderr 끝부분이 들어 있습니다.
 작업이 `failed`나 `needs_human`으로 끝나면 여기서 에이전트가 무엇을 받고 무엇을 답했는지 볼 수 있습니다.
@@ -151,11 +155,37 @@ allowed_tools = ["Read", "Glob", "Grep"]
 [planner]
 max_tasks = 8
 allowed_tools = ["Read", "Glob", "Grep"]
+
+[verify]                  # 리뷰 전에 작업 워크트리에서 통과해야 하는 명령
+command = []              # 예: ["python3", "-m", "pytest", "-q"]. 비워 두면 검증하지 않음
+max_fix_rounds = 2        # 검증 실패를 작업 에이전트가 고칠 수 있는 횟수
+timeout_seconds = 900
 ```
+
+### 검증 명령
+
+`verify.command`는 셸 없이 인자 목록 그대로 실행됩니다. 파이프나 `&&`가 필요하면 저장소에 스크립트를 두고
+`["./scripts/check.sh"]`처럼 지정하세요. 상대 경로는 작업 워크트리 기준입니다.
+`/`가 없는 명령(`pytest`, `npm` 등)은 실행 전에 PATH에서 찾아 보고, 없으면 에이전트를 부르기 전에 설정 오류로 멈춥니다.
+
+작업 워크트리는 새로 체크아웃한 폴더라 `.gitignore`에 있는 `.venv`나 `node_modules`가 없습니다.
+그래서 `[".venv/bin/pytest"]`는 실행되지 않고, `["npm", "test"]`는 의존성이 없어 실패할 수 있습니다.
+가상환경의 절대 경로를 쓰거나(`["/path/to/repo/.venv/bin/python", "-m", "pytest", "-q"]`), 의존성을 설치한 뒤 테스트하는 스크립트를 지정하세요.
+
+- 종료 코드 0이면 통과입니다. 실패하면 stdout과 stderr의 끝부분이 작업 에이전트에게 가고, 에이전트는 테스트를 지우거나 약하게 만들지 말라는 지시와 함께 같은 세션에서 고칩니다.
+- 명령을 찾을 수 없거나 실행할 수 없으면 에이전트에게 맡기지 않고 바로 `needs_human`이 됩니다.
+- 명령이 만든 파일(리포트, 캐시 등)은 검증 직후 버리고, 에이전트가 직접 테스트를 돌려 같은 파일을 남겨도 다음 커밋 전에 지웁니다. `.gitignore`에 있는 파일은 그대로 둡니다.
+- 명령이 추적 중인 파일을 바꾸면(포매터의 `--fix`, 스냅샷 갱신 등) 그 변경도 되돌리고 경고를 출력합니다. 이 경우 커밋된 코드는 통과한 상태와 다를 수 있으니, 검증 명령은 파일을 바꾸지 않게 설정하세요.
+- 검증이 끝내 실패하거나 수정 중 에이전트 실행이 실패해도 브랜치는 푸시되고 PR이 열려서, 사람이 PR에서 결과와 출력을 볼 수 있습니다. 리뷰는 건너뜁니다. `github.draft = false`면 이 PR도 바로 리뷰 준비 상태로 열리니 주의하세요.
+- `needs_human`이 된 작업을 직접 고칠 때는 워크트리에서 **커밋**한 뒤 `ccorch run plan.json --only <id>`로 다시 실행하세요. 커밋하지 않은 변경은 다시 실행할 때 버려집니다.
+- `ccorch status`에 `verify ok`/`verify failed`와 검증 수정 횟수가 나옵니다.
+- 리뷰어 프롬프트에는 검증을 통과했다는 사실이 들어갑니다. 리뷰어는 여전히 명령을 실행하지 못합니다.
+- 검증 실행도 실행 기록에 `verify`, 검증 수정은 `verify-fix`로 남습니다.
 
 ## 안전 장치
 
 - 작업 에이전트는 각자 워크트리 안에서만 실행됩니다. 기본 브랜치에는 직접 커밋하지 않고, 병합은 사람이 PR에서 합니다.
+- `verify.command`는 설정 파일에 적힌 그대로, 셸 없이 워크트리에서 실행됩니다. 에이전트가 만든 코드(테스트 등)를 실행하는 것이니, 믿을 수 있는 저장소에서만 켜세요.
 - 리뷰어와 플래너는 `plan` 권한 모드로 실행되고, `Edit, Write, NotebookEdit, Bash`는 `--disallowedTools`로 막으며, `agent.extra_args`도 넘기지 않습니다.
   리뷰어가 그래도 파일을 바꾸면 변경을 버리고 판정을 신뢰하지 않습니다(`needs_human`).
 - 리뷰 판정은 응답의 마지막 JSON 블록만 인정합니다. 판정을 읽을 수 없거나 리뷰 실행이 실패하면 승인으로 보지 않고 바로 `needs_human`이 됩니다.
@@ -166,7 +196,7 @@ allowed_tools = ["Read", "Glob", "Grep"]
 ## 비용
 
 모든 단계가 실제 Claude Code 실행이라 비용이 듭니다. 작업 하나당 최소 작업 실행 1회와 리뷰 1회이고,
-수정 라운드마다 수정 1회와 리뷰 1회가 더해집니다. `ccorch status`와 실행 요약에 누적 비용(`total_cost_usd`)이 나옵니다.
+리뷰 수정 라운드마다 수정 1회와 리뷰 1회, 검증 수정 라운드마다 수정 1회가 더해집니다(검증 명령 자체는 claude를 부르지 않습니다). `ccorch status`와 실행 요약에 누적 비용(`total_cost_usd`)이 나옵니다.
 처음에는 `max_parallel = 1`, 작은 계획, `max_budget_usd`로 시작하길 권합니다.
 
 ## 알려진 한계
@@ -189,6 +219,7 @@ src/ccorch/
   worktree.py      작업별 git 워크트리와 브랜치
   agent.py         claude -p 호출과 JSON 결과 해석
   review.py        읽기 전용 리뷰와 판정
+  verify.py        검증 명령 실행과 수정 프롬프트
   github.py        gh CLI로 라벨, 이슈, PR, 코멘트
   state.py         .ccorch/state.json, 실행 잠금
   jsonextract.py   모델 응답에서 마지막 JSON 객체 추출

@@ -13,6 +13,7 @@ from .github import GitHubClient, Ref, issue_body, pr_body
 from .review import Reviewer, ReviewVerdict, format_review_comment
 from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
+from .verify import Verifier, VerifyResult, describe, format_verify_comment, verify_fix_prompt
 from .worktree import WorktreeManager
 
 Logger = Callable[[str], None]
@@ -46,6 +47,7 @@ class Orchestrator:
         github: GitHubClient | None = None,
         reviewer: Reviewer | None = None,
         log: Logger = print,
+        verifier: Verifier | None = None,
     ):
         self.config = config
         self.plan = plan
@@ -55,6 +57,10 @@ class Orchestrator:
         self.github = github
         self.reviewer = reviewer
         self.log = log
+        self.verifier = verifier
+        # per task: untracked files the verify command produced, kept out of later commits
+        self._artifacts: dict[str, set[str]] = {}
+        self._verify_reasons: dict[str, str] = {}  # per task: why verification stopped
 
     # -- public API ---------------------------------------------------------
     def run(self, only: Sequence[str] | None = None) -> RunSummary:
@@ -181,6 +187,8 @@ class Orchestrator:
             worktree=str(path),
             start_commit=self.worktrees.start_commit(task.id),
             attempts=previous.attempts + 1,
+            verify_passed=None,
+            verify_rounds=0,
         )
         if self.github and previous.issue_number is None:
             issue = self.github.find_task_issue(task.id) or self.github.create_issue(
@@ -197,8 +205,20 @@ class Orchestrator:
             summary = previous.summary or ""
         else:
             summary = self._run_agent(task, path, previous)
+        try:
+            verified = self._verify_loop(task, path)
+        except TaskFailed:
+            if self.github:  # still show the work (and any fix commits) in a PR
+                self._best_effort(task, "publish", lambda: self._publish(task, path, summary))
+            raise
         if self.github:
+            # a failed verification is still published, so a person can see the work in the PR
             self._publish(task, path, summary)
+        if verified is not None:
+            self._comment(task, self._verify_comment(task, verified))
+            if not verified.ok:
+                self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
+                return
         if self.reviewer:
             if not self._review_loop(task, path):
                 self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
@@ -241,7 +261,9 @@ class Orchestrator:
         round_number = 0
         while True:
             round_number += 1
-            verdict = self.reviewer.review(task, self.worktrees.diff(path), path, self.plan.goal)
+            verdict = self.reviewer.review(
+                task, self.worktrees.diff(path), path, self.plan.goal, verification=self._verification_note()
+            )
             self._add_cost(task.id, verdict.cost_usd)
             if self.worktrees.discard_uncommitted(path):
                 # the reviewer is read-only; anything it changed is thrown away and not trusted
@@ -273,13 +295,116 @@ class Orchestrator:
             if not fix.ok:
                 raise TaskFailed(f"agent failed while addressing review: {fix.error}")
             before = self.worktrees.head(path)
+            self._drop_artifacts(task, path)
             self.worktrees.commit_all(path, f"Address review for {task.id} (round {round_number})")
             if self.worktrees.head(path) == before:
                 self.state.update(task.id, error="the agent changed nothing in response to the review")
                 return False
             self.state.update(task.id, commit=self.worktrees.head(path))
-            if self.github:
-                self.worktrees.push(path, task.id)
+            try:
+                verified = self._verify_loop(task, path)
+            finally:
+                if self.github:  # the PR must show the fix commits even when verification stops
+                    self.worktrees.push(path, task.id)
+            if verified is not None and not verified.ok:
+                self._comment(task, self._verify_comment(task, verified))
+                return False
+
+    # -- verification -------------------------------------------------------
+    def _verify_loop(self, task: Task, path: Path) -> VerifyResult | None:
+        """Run the verify command and let the worker fix failures, up to verify.max_fix_rounds.
+
+        Returns the last result (None when no command is configured). On failure the task error
+        says why; the caller decides what that means for the task.
+        """
+        if self.verifier is None:
+            return None
+        command = self.verifier.command_text
+        max_rounds = self.config.verify.max_fix_rounds
+        fixes = 0
+        while True:
+            result = self.verifier.run(task.id, path)
+            self._clean_after_verify(task, path)
+            self.state.update(task.id, verify_passed=result.ok)
+            self.log(f"[{task.id}] verify: {describe(result, command)}")
+            if result.ok:
+                return result
+            if result.could_not_start:
+                return self._verify_stop(task, result, "Check `verify.command` in the config.")
+            if fixes >= max_rounds:
+                return self._verify_stop(
+                    task, result, f"The worker could not make it pass within {max_rounds} fix round(s)."
+                )
+            fixes += 1
+            state = self.state.get(task.id)
+            round_total = state.verify_rounds + 1
+            self.state.update(task.id, verify_rounds=round_total)
+            fix = self.agent.run(
+                verify_fix_prompt(task, command, result, include_task=state.session_id is None),
+                cwd=path,
+                label=(task.id, "verify-fix"),
+                resume=state.session_id,
+                append_system_prompt=WORKER_SYSTEM_PROMPT,
+            )
+            self._add_cost(task.id, fix.cost_usd)
+            if fix.session_id:
+                self.state.update(task.id, session_id=fix.session_id)
+            if not fix.ok:
+                raise TaskFailed(f"agent failed while fixing the verification: {fix.error}")
+            before = self.worktrees.head(path)
+            self._drop_artifacts(task, path)
+            self.worktrees.commit_all(path, f"Fix verification for {task.id} (round {round_total})")
+            if self.worktrees.head(path) == before:
+                return self._verify_stop(task, result, "The worker changed nothing to fix it.")
+            self.state.update(task.id, commit=self.worktrees.head(path))
+
+    def _verify_stop(self, task: Task, result: VerifyResult, reason: str) -> VerifyResult:
+        assert self.verifier is not None
+        self._verify_reasons[task.id] = reason
+        self.state.update(
+            task.id, error=f"verification failed: {describe(result, self.verifier.command_text)}. {reason}"
+        )
+        return result
+
+    def _clean_after_verify(self, task: Task, path: Path) -> None:
+        """Throw away what the verify command wrote, so the next commit holds only the agent's work."""
+        changed = self.worktrees.changed_paths(path)
+        if not changed:
+            return
+        untracked = self.worktrees.untracked(path)
+        self._artifacts.setdefault(task.id, set()).update(untracked)
+        modified = [p for p in changed if p not in untracked]
+        if modified:
+            # e.g. a formatter or a snapshot update: the committed tree is not the one that passed
+            self.log(f"[{task.id}] warning: the verify command changed tracked files, which were reverted: "
+                     + ", ".join(modified[:5]) + (" ..." if len(modified) > 5 else ""))
+        self.worktrees.discard_uncommitted(path)
+
+    def _drop_artifacts(self, task: Task, path: Path) -> None:
+        """Delete files the verify command is known to produce when an agent run left them behind."""
+        known = self._artifacts.get(task.id)
+        if not known:
+            return
+        for name in sorted(self.worktrees.untracked(path) & known):
+            (path / name).unlink(missing_ok=True)
+
+    def _verify_comment(self, task: Task, result: VerifyResult) -> str:
+        assert self.verifier is not None
+        reason = ""
+        if not result.ok:
+            reason = f"{self._verify_reasons.get(task.id, '')} This needs a human decision.".strip()
+        return format_verify_comment(result, self.verifier.command_text, reason)
+
+    def _verification_note(self) -> str:
+        if self.verifier is None:
+            return ""
+        return f"`{self.verifier.command_text}` passed in this branch's working directory."
+
+    def _best_effort(self, task: Task, what: str, action: Callable[[], object]) -> None:
+        try:
+            action()
+        except Exception as exc:  # noqa: BLE001 - the original failure matters more
+            self.log(f"[{task.id}] could not {what}: {exc}")
 
     def _mark_ready(self, task: Task) -> None:
         """Mark an approved draft PR ready for review, when configured. Best effort."""
