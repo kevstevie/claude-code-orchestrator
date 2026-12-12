@@ -47,7 +47,8 @@ def test_a_fair_case_is_ok(tmp_path):
     case = load_case(make_case(tmp_path / "bench"))
     assert case.id == "calc" and case.plan.goal == "a calculator" and case.timeout_seconds == 600
     report = check_case(case, tmp_path / "work", SubprocessRunner())
-    assert report.ok and not report.warnings
+    assert report.ok and not report.warnings and report.status == "ok"
+    assert report.notes[0].startswith("at the start the hidden check failed (exit 1): ")
 
 
 def test_a_case_already_solved_at_the_start_is_flagged(tmp_path):
@@ -66,6 +67,7 @@ def test_no_solution_is_only_a_warning(tmp_path):
     case = load_case(make_case(tmp_path / "bench", solution=None))
     report = check_case(case, tmp_path / "work", SubprocessRunner())
     assert report.ok and "no solution/" in report.warnings[0]
+    assert report.status == "unverified" and not report.verified
 
 
 def test_visible_check_must_pass_with_the_solution(tmp_path):
@@ -74,7 +76,7 @@ def test_visible_check_must_pass_with_the_solution(tmp_path):
     case = load_case(make_case(tmp_path / "bench", extra=extra))
     assert case.visible_check == tuple(fail)
     report = check_case(case, tmp_path / "work", SubprocessRunner())
-    assert report.problems == ["the visible check failed (exit 3) with the solution applied"]
+    assert report.problems == ["the visible check failed (exit 3) with the solution applied: (no output)"]
 
 
 def test_a_check_that_times_out_is_flagged(tmp_path):
@@ -101,7 +103,13 @@ def test_a_check_that_cannot_start_is_flagged(tmp_path):
     (lambda c: (c / "plan.json").write_text("{}"), "exactly one of plan.toml or plan.json"),
     (lambda c: (c / "plan.toml").write_text("tasks = 3\n"), "plan"),
     (lambda c: __import__("shutil").rmtree(c / "hidden"), "missing the hidden/"),
-    (lambda c: (c / "hidden" / "test_calc.py").unlink(), "hidden/ is empty"),
+    (lambda c: (c / "hidden" / "test_calc.py").unlink(), "hidden/ has no files"),
+    (lambda c: ((c / "hidden" / "test_calc.py").unlink(), (c / "hidden" / "sub").mkdir()), "hidden/ has no files"),
+    (lambda c: (c / "repo" / "link.py").symlink_to("/etc/hostname"), "symlinks are not allowed"),
+    (lambda c: (c / "repo" / "tests").symlink_to(c / "hidden"), "symlinks are not allowed"),
+    (lambda c: (c / "solution" / "x.py").symlink_to("calc.py"), "symlinks are not allowed"),
+    (lambda c: (c / "repo" / ".git").mkdir(), "git metadata"),
+    (lambda c: (c / "hidden" / "pkg" / ".git").mkdir(parents=True), "git metadata"),
 ])
 def test_malformed_cases_are_rejected(tmp_path, change, message):
     case = make_case(tmp_path)
@@ -139,9 +147,46 @@ def test_cli_eval_check(tmp_path, capsys):
     assert main(["eval", "check", str(tmp_path / "bench")]) == 0
     assert "good: ok" in capsys.readouterr().out
     make_case(tmp_path / "bench", "solved", start="def add(a, b):\n    return a + b\n")
+    make_case(tmp_path / "bench", "unsolved", solution=None)
     assert main(["eval", "check", str(tmp_path / "bench"), "--keep", str(tmp_path / "keep")]) == 1
     out = capsys.readouterr().out
-    assert "solved: NOT OK" in out and "1 of 2 case(s) ok" in out
+    assert "solved: NOT OK" in out and "unsolved: unverified" in out
+    assert "1 ok, 1 unverified (no solution), 1 not ok" in out
     assert (tmp_path / "keep" / "good" / "solved" / "test_calc.py").exists()
     assert main(["eval", "check", str(tmp_path / "bench"), "--keep", str(tmp_path / "keep")]) == 2
     assert main(["eval", "check", str(tmp_path / "missing")]) == 2
+    (tmp_path / "file").write_text("x")
+    assert main(["eval", "check", str(tmp_path / "bench"), "--keep", str(tmp_path / "file")]) == 2
+
+
+def test_ignored_files_are_part_of_the_start(tmp_path):
+    case_dir = make_case(tmp_path / "bench")
+    (case_dir / "repo" / ".gitignore").write_text("data.txt\n")
+    (case_dir / "repo" / "data.txt").write_text("fixture")
+    dest = tmp_path / "trial"
+    materialize(load_case(case_dir), dest, SubprocessRunner())
+    assert sorted(git(dest, "ls-files").split()) == [".gitignore", "calc.py", "data.txt"]
+    assert git(dest, "status", "--porcelain", "--ignored") == ""
+
+
+def test_an_empty_repo_gives_an_empty_start_commit(tmp_path):
+    case_dir = make_case(tmp_path / "bench")
+    (case_dir / "repo" / "calc.py").unlink()
+    dest = tmp_path / "trial"
+    commit = materialize(load_case(case_dir), dest, SubprocessRunner())
+    assert len(commit) == 40 and git(dest, "ls-files") == ""
+
+
+def test_the_id_comes_from_the_folder_even_for_dot(tmp_path, monkeypatch):
+    case_dir = make_case(tmp_path / "bench", "my-case")
+    monkeypatch.chdir(case_dir)
+    assert load_case(".").id == "my-case"
+    bad = make_case(tmp_path / "bench", "Bad_Name")
+    with pytest.raises(BenchError, match="set `id` in case.toml"):
+        load_case(bad)
+
+
+def test_a_visible_check_that_cannot_start_is_flagged(tmp_path):
+    extra = 'visible_check = ["no-such-command-xyz"]\n'
+    report = check_case(load_case(make_case(tmp_path / "bench", extra=extra)), tmp_path / "w", SubprocessRunner())
+    assert any(p.startswith("the visible check could not start") for p in report.problems)

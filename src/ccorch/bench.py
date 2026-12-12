@@ -9,11 +9,14 @@ A case is a directory:
     solution/     optional reference solution, used to check that the case can be solved
 
 A fair case fails its hidden check at the start and passes it once the solution is applied;
-`check_case` verifies both without running claude.
+`check_case` verifies both without running claude. The solution and the hidden tests are copied
+over the starting files, so they can add or replace files but not delete them. Cases may not
+contain symlinks or `.git` directories, so nothing is copied from outside the case.
 """
 
 from __future__ import annotations
 
+import os
 import shutil
 import tomllib
 from dataclasses import dataclass, field
@@ -78,9 +81,12 @@ def load_case(path: Path | str) -> BenchCase:
     unknown = sorted(set(data) - CASE_KEYS)
     if unknown:
         raise BenchError(f"{case_file}: unknown key(s): {', '.join(unknown)}")
-    case_id = data.get("id", path.name)
+    case_id = data.get("id", path.resolve().name)
     if not isinstance(case_id, str) or not TASK_ID_RE.fullmatch(case_id):
-        raise BenchError(f"{case_file}: id must be lowercase letters, digits and dashes (at most 48) (got {case_id!r})")
+        hint = "" if "id" in data else "; set `id` in case.toml when the folder name is not a valid id"
+        raise BenchError(
+            f"{case_file}: id must be lowercase letters, digits and dashes, at most 48 (got {case_id!r}){hint}"
+        )
     description = data.get("description", "")
     if not isinstance(description, str):
         raise BenchError(f"{case_file}: description must be a string")
@@ -95,10 +101,13 @@ def load_case(path: Path | str) -> BenchCase:
     except PlanError as exc:
         raise BenchError(str(exc)) from exc
     for sub in ("repo", "hidden"):
-        if not (path / sub).is_dir():
+        if not (path / sub).is_dir() or (path / sub).is_symlink():
             raise BenchError(f"{path}: missing the {sub}/ directory")
-    if not any((path / "hidden").rglob("*")):
-        raise BenchError(f"{path}: hidden/ is empty; the hidden tests are what a trial is graded on")
+    for sub in ("repo", "hidden", "solution"):
+        if (path / sub).exists():
+            _check_tree(path / sub)
+    if not any(p.is_file() for p in (path / "hidden").rglob("*")):
+        raise BenchError(f"{path}: hidden/ has no files; the hidden tests are what a trial is graded on")
     return BenchCase(
         id=case_id,
         path=path,
@@ -108,6 +117,19 @@ def load_case(path: Path | str) -> BenchCase:
         visible_check=_commands(data, "visible_check", case_file, required=False),
         timeout_seconds=timeout,
     )
+
+
+def _check_tree(root: Path) -> None:
+    """Reject what could reach outside a trial: symlinks (to anywhere) and git metadata."""
+    if root.is_symlink():
+        raise BenchError(f"{root}: symlinks are not allowed in a case")
+    for current, dirs, files in os.walk(root):
+        for name in dirs + files:
+            entry = Path(current, name)
+            if entry.is_symlink():
+                raise BenchError(f"{entry}: symlinks are not allowed in a case")
+            if name == ".git":
+                raise BenchError(f"{entry}: a case may not contain git metadata (.git)")
 
 
 def case_dirs(path: Path | str) -> list[Path]:
@@ -154,8 +176,11 @@ def materialize(case: BenchCase, dest: Path, runner: CommandRunner, base_branch:
     git(runner, dest, "config", "user.name", "ccorch eval")
     git(runner, dest, "config", "user.email", "ccorch-eval@localhost")
     git(runner, dest, "config", "commit.gpgsign", "false")
-    git(runner, dest, "add", "-A")
-    git(runner, dest, "commit", "-q", "--allow-empty", "-m", f"start of case {case.id}")
+    # -f: files matched by the case's own .gitignore are part of the start too, so every condition
+    # (worktrees are built from this commit) sees the same files
+    git(runner, dest, "add", "-A", "-f")
+    git(runner, dest, "-c", "core.hooksPath=/dev/null", "commit", "-q", "--no-verify", "--allow-empty",
+        "-m", f"start of case {case.id}")
     return git(runner, dest, "rev-parse", "HEAD")
 
 
@@ -176,10 +201,23 @@ class CaseCheck:
     case_id: str
     problems: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # what happened, for a human to judge
+    verified: bool = False  # the reference solution was shown to pass
 
     @property
     def ok(self) -> bool:
         return not self.problems
+
+    @property
+    def status(self) -> str:
+        if self.problems:
+            return "NOT OK"
+        return "ok" if self.verified else "unverified"
+
+
+def last_line(result: CommandResult) -> str:
+    lines = [l for l in (result.stdout + "\n" + result.stderr).splitlines() if l.strip()]
+    return lines[-1].strip()[:200] if lines else "(no output)"
 
 
 def check_case(case: BenchCase, workdir: Path, runner: CommandRunner) -> CaseCheck:
@@ -188,17 +226,26 @@ def check_case(case: BenchCase, workdir: Path, runner: CommandRunner) -> CaseChe
     start = workdir / case.id / "start"
     start.mkdir(parents=True)
     materialize(case, start, runner)
+    if case.visible_check:
+        visible = run_command(case, case.visible_check, start, runner)
+        if visible.returncode in (126, 127):
+            report.problems.append(f"the visible check could not start: {last_line(visible)}")
     overlay(case.hidden_dir, start)
     result = run_command(case, case.check, start, runner)
+    # a failure can also come from a broken environment (a missing test runner, no tests found),
+    # so show why it failed
+    report.notes.append(f"at the start the hidden check {outcome(result)}: {last_line(result)}")
     if result.returncode == 0:
         report.problems.append("the hidden check already passes at the start, so the case measures nothing")
     elif result.timed_out:
         report.problems.append(f"the hidden check timed out at the start (timeout_seconds = {case.timeout_seconds})")
     elif result.returncode in (126, 127):
-        report.problems.append(f"the hidden check could not start: {(result.stderr or '').strip()[-300:]}")
+        report.problems.append(f"the hidden check could not start: {last_line(result)}")
 
     if case.solution_dir is None:
-        report.warnings.append("no solution/ directory, so nobody has shown the case can be solved")
+        report.warnings.append(
+            "no solution/ directory: nothing shows the case can be solved, or that the start fails for the right reason"
+        )
         return report
     solved = workdir / case.id / "solved"
     solved.mkdir(parents=True)
@@ -207,10 +254,10 @@ def check_case(case: BenchCase, workdir: Path, runner: CommandRunner) -> CaseChe
     if case.visible_check:
         visible = run_command(case, case.visible_check, solved, runner)
         if visible.returncode != 0:
-            report.problems.append(f"the visible check {outcome(visible)} with the solution applied")
+            report.problems.append(f"the visible check {outcome(visible)} with the solution applied: {last_line(visible)}")
     overlay(case.hidden_dir, solved)
     result = run_command(case, case.check, solved, runner)
     if result.returncode != 0:
-        tail = (result.stdout + result.stderr).strip()[-500:]
-        report.problems.append(f"the hidden check {outcome(result)} with the solution applied: {tail}")
+        report.problems.append(f"the hidden check {outcome(result)} with the solution applied: {last_line(result)}")
+    report.verified = not report.problems
     return report
