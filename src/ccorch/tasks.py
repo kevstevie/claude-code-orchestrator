@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
-TASK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,47}$")
+TASK_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,47}")
 
 
 class PlanError(ValueError):
@@ -53,6 +53,8 @@ class Task:
 def _str_tuple(value: Any, task_id: str, key: str) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise PlanError(f"task {task_id!r}: {key!r} must be a list of strings")
+    if key == "depends_on" and len(set(value)) != len(value):
+        raise PlanError(f"task {task_id!r}: 'depends_on' lists the same task more than once")
     return tuple(value)
 
 
@@ -68,6 +70,9 @@ class Plan:
     def from_dict(cls, data: dict[str, Any]) -> "Plan":
         if not isinstance(data, dict):
             raise PlanError("plan must be a table/object")
+        unknown = sorted(set(data) - {"goal", "tasks"})
+        if unknown:
+            raise PlanError(f"unknown plan field(s): {', '.join(unknown)}")
         goal = data.get("goal", "")
         if not isinstance(goal, str):
             raise PlanError("'goal' must be a string")
@@ -92,7 +97,7 @@ class Plan:
     def validate(self) -> None:
         seen: set[str] = set()
         for task in self.tasks:
-            if not TASK_ID_RE.match(task.id):
+            if not TASK_ID_RE.fullmatch(task.id):
                 raise PlanError(
                     f"invalid task id {task.id!r}: use lowercase letters, digits and dashes (max 48)"
                 )
@@ -114,7 +119,7 @@ class Plan:
         while remaining:
             ready = [t for t in self.tasks if t.id in remaining and not remaining[t.id]]
             if not ready:
-                raise PlanError(f"dependency cycle among: {', '.join(sorted(remaining))}")
+                raise PlanError(f"dependency cycle: these tasks can never run: {', '.join(sorted(remaining))}")
             for task in ready:
                 order.append(task)
                 del remaining[task.id]
@@ -150,6 +155,8 @@ def load_plan(path: Path | str) -> Plan:
         text = path.read_text(encoding="utf-8")
     except FileNotFoundError as exc:
         raise PlanError(f"plan file not found: {path}") from exc
+    except (OSError, UnicodeDecodeError) as exc:
+        raise PlanError(f"could not read {path}: {exc}") from exc
     try:
         data = json.loads(text) if path.suffix == ".json" else tomllib.loads(text)
     except (json.JSONDecodeError, tomllib.TOMLDecodeError) as exc:

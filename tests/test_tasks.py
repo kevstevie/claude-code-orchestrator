@@ -43,6 +43,8 @@ def test_dependents_are_transitive():
         ((("a", ["zzz"]),), "unknown task"),
         ((("a", []), ("a", [])), "duplicate"),
         ((("Bad_ID", []),), "invalid task id"),
+        ((("abc\n", []),), "invalid task id"),
+        ((("a", []), ("b", ["a", "a"])), "more than once"),
     ],
 )
 def test_invalid_plans(specs, message):
@@ -54,6 +56,7 @@ def test_invalid_plans(specs, message):
     "data, message",
     [
         ({"goal": "g", "tasks": []}, "non-empty 'tasks'"),
+        ({"gaol": "g", "tasks": [{"id": "a", "title": "t", "prompt": "p"}]}, "unknown plan field"),
         ({"goal": "g", "tasks": [{"id": "a", "title": "", "prompt": "p"}]}, "'title'"),
         ({"goal": "g", "tasks": [{"id": "a", "title": "t", "prompt": "p", "deps": []}]}, "unknown field"),
         ({"goal": "g", "tasks": [{"id": "a", "title": "t", "prompt": "p", "depends_on": "b"}]}, "list of strings"),
@@ -87,6 +90,12 @@ def test_load_errors(tmp_path):
     bad.write_text("{")
     with pytest.raises(PlanError, match="could not parse"):
         load_plan(bad)
+    with pytest.raises(PlanError, match="could not read"):
+        load_plan(tmp_path)
+    binary = tmp_path / "bin.toml"
+    binary.write_bytes(b"\xff\xfe\x00")
+    with pytest.raises(PlanError, match="could not read"):
+        load_plan(binary)
     with pytest.raises(PlanError, match="JSON"):
         save_plan(make_plan(("a", [])), tmp_path / "plan.toml")
 
