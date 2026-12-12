@@ -6,7 +6,7 @@ import threading
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Any, Callable, Sequence
 
 from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, Usage, fix_prompt, task_prompt
 from .config import Config
@@ -327,7 +327,7 @@ class Orchestrator:
             self._check_budget("addressing the review")
             session = self._resumable(self.state.get(task.id).session_id)
             fix = self.agent.run(
-                fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
+                fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None, goal=self.plan.goal),
                 cwd=path,
                 label=(task.id, "fix"),
                 resume=session,
@@ -386,7 +386,7 @@ class Orchestrator:
             self.state.update(task.id, verify_rounds=round_total)
             session = self._resumable(state.session_id)
             fix = self.agent.run(
-                verify_fix_prompt(task, command, result, include_task=session is None),
+                verify_fix_prompt(task, command, result, include_task=session is None, goal=self.plan.goal),
                 cwd=path,
                 label=(task.id, "verify-fix"),
                 resume=session,
@@ -527,14 +527,11 @@ class Orchestrator:
 
     def _add_cost(self, task_id: str, cost: float, usage: Usage | None = None) -> None:
         current = self.state.get(task_id)
-        changes: dict = {"cost_usd": current.cost_usd + cost}
+        changes: dict[str, Any] = {"cost_usd": current.cost_usd + cost}
         if usage is not None:
-            changes.update(
-                input_tokens=current.input_tokens + usage.input_tokens,
-                output_tokens=current.output_tokens + usage.output_tokens,
-                cache_write_tokens=current.cache_write_tokens + usage.cache_write_tokens,
-                cache_read_tokens=current.cache_read_tokens + usage.cache_read_tokens,
-            )
+            total = Usage(current.input_tokens, current.output_tokens,
+                          current.cache_write_tokens, current.cache_read_tokens) + usage
+            changes.update(total.to_dict())
         self.state.update(task_id, **changes)
         with self._spent_lock:
             self._run_spent += cost

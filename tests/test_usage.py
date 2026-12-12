@@ -139,3 +139,73 @@ def test_status_shows_cache_and_totals(repo, monkeypatch, capsys):
     out = capsys.readouterr().out
     assert "cache 60%" in out
     assert "total: $0.02, input 2,000 tokens (cache read 60%, cache write 600), output 100" in out
+
+
+def test_a_fresh_fix_session_gets_the_whole_task_again(repo):
+    config = config_from_dict({"agent": {"resume_sessions": False}})
+    plan = Plan.from_dict({"goal": "the goal", "tasks": [
+        {"id": "a", "title": "A", "prompt": "do a", "acceptance": ["a works"]}]})
+    from ccorch.agent import fix_prompt, task_prompt
+    from ccorch.verify import VerifyResult, verify_fix_prompt
+    task = plan.tasks[0]
+    whole = task_prompt(task, plan.goal)
+    assert "Overall project goal: the goal" in whole and "- a works" in whole
+    assert whole in fix_prompt(task, ["x"], include_task=True, goal=plan.goal)
+    result = VerifyResult(False, 1, "boom", 0.1, False, False)
+    assert whole in verify_fix_prompt(task, "check", result, include_task=True, goal=plan.goal)
+    assert "Task ID: a" not in verify_fix_prompt(task, "check", result)
+
+
+def test_verify_fix_without_resume(repo):
+    import sys
+    check = [sys.executable, "-c", "import pathlib, sys; sys.exit(1 if pathlib.Path('bad.txt').exists() else 0)"]
+    config = config_from_dict({"agent": {"resume_sessions": False}, "review": {"enabled": False},
+                               "verify": {"command": check, "timeout_seconds": 60}})
+    plan = Plan.from_dict({"goal": "g", "tasks": [{"id": "a", "title": "A", "prompt": "do a"}]})
+    steps = iter([write("bad.txt"), lambda cwd: (cwd / "bad.txt").unlink() or "fixed"])
+    fake = FakeClaude(SubprocessRunner(), lambda t, p, cwd, a: next(steps)(Path(cwd)), usage=USAGE)
+    from ccorch.verify import Verifier
+    orch = Orchestrator(
+        config=config, plan=plan, state=StateStore(state_path(repo, config)),
+        agent=ClaudeAgent(config.agent, fake), worktrees=WorktreeManager(repo, config.git, fake),
+        verifier=Verifier(config.verify, fake, None), log=lambda m: None,
+    )
+    assert orch.run().ok
+    fix = fake.claude_calls[1]
+    assert "--resume" not in fix["args"]
+    assert fix["prompt"].startswith("The verification command") and "Task ID: a" in fix["prompt"]
+    assert orch.state.get("a").input_tokens == 200
+
+
+def test_failed_and_tampering_reviews_still_count_tokens(repo):
+    def tamper(cwd):
+        (cwd / "a.txt").write_text("changed by the reviewer")
+        return verdict(True)
+    orch, _ = build(repo, [write("a.txt"), tamper])
+    assert not orch.run().ok
+    assert orch.state.get("a").cache_read_tokens == 1200  # worker + the review that modified files
+
+    from ccorch.state import TaskStatus
+    orch, fake = build(repo, [write("b.txt"), lambda cwd: (False, "review crashed")])
+    orch.state.update("a", status=TaskStatus.PENDING, commit=None, cache_read_tokens=0)
+    orch.run()
+    assert orch.state.get("a").cache_read_tokens == 1200
+
+
+def test_retry_without_resume_starts_a_new_session(repo):
+    from ccorch.state import TaskStatus
+    orch, fake = build(repo, [lambda cwd: (False, "crashed"), write("a.txt"), review(True)],
+                       resume_sessions=False)
+    assert not orch.run().ok
+    orch.state.update("a", status=TaskStatus.PENDING)
+    assert orch.run().ok
+    retry = fake.claude_calls[1]
+    assert "--resume" not in retry["args"] and retry["prompt"].startswith("This is a retry")
+    assert orch.state.get("a").input_tokens == 300
+
+
+def test_bad_token_values_in_a_hand_edited_state_become_zero():
+    from ccorch.state import TaskState
+    state = TaskState.from_dict({"id": "a", "input_tokens": None, "output_tokens": "5",
+                                 "cache_read_tokens": -1, "cache_write_tokens": 7})
+    assert (state.input_tokens, state.output_tokens, state.cache_read_tokens, state.cache_write_tokens) == (0, 0, 0, 7)

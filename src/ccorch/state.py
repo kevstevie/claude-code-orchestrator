@@ -64,7 +64,13 @@ class TaskState:
         known = {f.name for f in fields(cls)}
         values = {k: v for k, v in data.items() if k in known}
         values["status"] = TaskStatus(values.get("status", "pending"))
+        for name in TOKEN_FIELDS:  # sums that a hand-edited file may have broken
+            value = values.get(name, 0)
+            values[name] = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else 0
         return cls(**values)
+
+
+TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_write_tokens", "cache_read_tokens")
 
 
 class StateError(RuntimeError):

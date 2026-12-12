@@ -245,10 +245,10 @@ def cmd_status(args: argparse.Namespace) -> int:
             extra.append(s.error.splitlines()[0][:100])
         print(f"{s.id:<{width}}  {s.status.value:<11}  ${s.cost_usd:>6.2f}  {'  '.join(extra)}")
     total = sum((task_usage(s) for s in states), Usage())
-    if total.total_input_tokens or total.output_tokens:
-        print(
-            f"\ntotal: ${sum(s.cost_usd for s in states):.2f}, {format_tokens(total)}"
-        )
+    line = f"\ntotal: ${sum(s.cost_usd for s in states):.2f}"
+    if total.total_input_tokens or total.output_tokens:  # state from before tokens were recorded has none
+        line += f", {format_tokens(total)}"
+    print(line)
     logs = logs_path(root, config)
     if logs.is_dir():
         print(f"\nrun logs: {logs}/<task>/")

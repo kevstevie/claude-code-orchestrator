@@ -252,13 +252,13 @@ def task_prompt(task: Task, goal: str = "") -> str:
 
 
 def fix_prompt(
-    task: Task, review_comments: Sequence[str], summary: str = "", include_task: bool = False
+    task: Task, review_comments: Sequence[str], summary: str = "", include_task: bool = False, goal: str = ""
 ) -> str:
     lines = [
         f"A reviewer looked at your changes for task {task.id} ({task.title}) and requested changes.",
     ]
-    if include_task:  # no session to resume, so restate what the task was
-        lines += ["", "The task was:", task.prompt]
+    if include_task:  # a new session: restate the task exactly as the first run got it
+        lines += ["", "The task was:", "", task_prompt(task, goal)]
     if summary:
         lines += ["", f"Review summary: {summary}"]
     if review_comments:
