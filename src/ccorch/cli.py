@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 import argparse
+import math
 import shutil
 import sys
 import tempfile
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
 from . import __version__
 from .agent import ClaudeAgent, Usage
 from .bench import BenchCase, BenchError, CaseCheck, check_case, load_bench
+from .evaluate import CONDITION_NAMES, EvalSettings, parse_condition, run_eval, trial_schedule
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
@@ -93,6 +97,23 @@ def build_parser() -> argparse.ArgumentParser:
     check.add_argument("bench", help="a case directory, or a directory of cases")
     check.add_argument("--keep", metavar="DIR", help="build the checkouts in DIR and keep them (default: a temp dir)")
     check.set_defaults(func=cmd_eval_check)
+    erun = eval_sub.add_parser(
+        "run", help="run benchmark trials under each condition and append the results as JSON lines "
+                    "(uses real claude runs, which cost money)"
+    )
+    erun.add_argument("bench", help="a case directory, or a directory of cases")
+    erun.add_argument("--conditions", default="baseline,harness+verify+review",
+                      help=f"comma-separated, from: {', '.join(CONDITION_NAMES)} (default: %(default)s)")
+    erun.add_argument("--trials", type=positive_int, default=3, help="trials per case and condition (default: 3)")
+    erun.add_argument("--cases", help="comma-separated case ids (default: every case)")
+    erun.add_argument("--out", default="eval-results.jsonl", help="results file, appended to (default: %(default)s)")
+    erun.add_argument("--results-dir", help="where finished trials are archived (default: the --out path "
+                                            "without its suffix, plus -trials); trials run in temp dirs")
+    erun.add_argument("--trial-budget-usd", type=float,
+                      help="required: the dollar cap for one whole trial, the same for every condition "
+                           "(max_total_cost_usd for the harness, --max-budget-usd for the baseline's single run)")
+    erun.add_argument("--dry-run", action="store_true", help="only list the trials")
+    erun.set_defaults(func=cmd_eval_run)
     return parser
 
 
@@ -405,6 +426,59 @@ def _check_cases(cases: list[BenchCase], workdir: Path, runner: CommandRunner) -
             print(f"  {line}")
     print(f"\n{counts['ok']} ok, {counts['unverified']} unverified (no solution), {counts['NOT OK']} not ok")
     return 1 if counts["NOT OK"] else 0
+
+
+def cmd_eval_run(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    try:
+        cases = load_bench(args.bench)
+    except BenchError as exc:
+        print(f"bench error: {exc}", file=sys.stderr)
+        return 2
+    if args.cases:
+        wanted = [c.strip() for c in args.cases.split(",") if c.strip()]
+        unknown = sorted(set(wanted) - {c.id for c in cases})
+        if unknown:
+            print(f"unknown case(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        cases = [c for c in cases if c.id in wanted]
+    names = [n.strip() for n in args.conditions.split(",") if n.strip()]
+    conditions = [parse_condition(n) for n in dict.fromkeys(names)]
+    if not conditions:
+        print("no conditions given", file=sys.stderr)
+        return 2
+    budget = args.trial_budget_usd
+    if budget is not None and not (math.isfinite(budget) and budget > 0):
+        print("--trial-budget-usd must be a positive number", file=sys.stderr)
+        return 2
+    schedule = trial_schedule(cases, conditions, args.trials)
+    print(f"{len(schedule)} trial(s): {len(cases)} case(s) x {len(conditions)} condition(s) x {args.trials}")
+    if args.dry_run:
+        for case, condition, n in schedule:
+            print(f"  {case.id} / {condition.name} / trial {n}")
+        return 0
+    if budget is None:
+        print("--trial-budget-usd is required, so every condition gets the same cap", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    results_dir = (Path(args.results_dir) if args.results_dir else out.with_name(out.stem + "-trials")).resolve()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:6]
+    settings = EvalSettings(config=config, results_dir=results_dir, runner=SubprocessRunner(),
+                            trial_budget_usd=budget, run_id=run_id)
+    print(f"run {run_id}; trials are archived in {results_dir}")
+    try:
+        results = run_eval(cases, conditions, args.trials, settings, out)
+    except BenchError as exc:
+        print(f"bench error: {exc}", file=sys.stderr)
+        return 2
+    passed = sum(r.passed for r in results)
+    broken = sum(1 for r in results if r.infra_error)
+    print(f"\n{passed} of {len(results)} trial(s) passed; results appended to {out}")
+    if broken:
+        print(f"{broken} trial(s) broke for reasons outside the agents (infra_error); "
+              "they say nothing about the conditions", file=sys.stderr)
+        return 1
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
