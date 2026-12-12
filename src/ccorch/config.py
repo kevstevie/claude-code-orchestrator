@@ -178,7 +178,7 @@ enabled = false           # true: create an issue and a PR per task via the gh C
 # repo = "owner/name"     # default: the repo gh infers from the current directory
 labels = ["ccorch"]
 draft = true
-ready_when_approved = false   # true: mark the draft PR ready once the review approves (merging stays manual)
+ready_when_approved = false   # true: mark the draft PR ready once the review approves (needs [review] enabled; merging stays manual)
 
 [review]
 enabled = true            # a second, read-only Claude Code run reviews each diff

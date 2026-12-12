@@ -9,7 +9,7 @@ from typing import Callable, Sequence
 
 from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, fix_prompt, task_prompt
 from .config import Config
-from .github import GitHubClient, issue_body, pr_body
+from .github import GitHubClient, Ref, issue_body, pr_body
 from .review import Reviewer, ReviewVerdict, format_review_comment
 from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
@@ -65,6 +65,8 @@ class Orchestrator:
     def _run(self, selected: set[str], explicit: bool) -> RunSummary:
         self.state.sync(self.plan.ids)
         self.worktrees.ensure_ignored(extra_dirs=[self.config.state_dir])
+        if self.github and self.config.github.ready_when_approved and not self.reviewer:
+            self.log("warning: github.ready_when_approved does nothing while the review is disabled")
         if self.github:
             self.github.ensure_labels()
         self._reset_interrupted(selected, explicit)
@@ -166,11 +168,18 @@ class Orchestrator:
     def _execute(self, task: Task) -> None:
         previous = self.state.get(task.id)
         merge = [self.worktrees.branch_for(dep) for dep in task.depends_on]
-        path = self.worktrees.create(task.id, merge_branches=merge)
+        path = self.worktrees.create(
+            task.id,
+            merge_branches=merge,
+            # only bring back work this state knows about, so a new plan reusing an id starts fresh
+            restore_from_remote=self.github is not None and previous.commit is not None,
+            start_commit=previous.start_commit,
+        )
         self.state.update(
             task.id,
             branch=self.worktrees.branch_for(task.id),
             worktree=str(path),
+            start_commit=self.worktrees.start_commit(task.id),
             attempts=previous.attempts + 1,
         )
         if self.github and previous.issue_number is None:
@@ -277,6 +286,14 @@ class Orchestrator:
         if not (self.github and gh.draft and gh.ready_when_approved and pr_number is not None):
             return
         try:
+            open_dependencies = [
+                d for d in task.depends_on
+                if self.github.find_open_pr(self.worktrees.branch_for(d)) is not None
+            ]
+            if open_dependencies:
+                # ready-for-review before the dependencies merge invites merging out of order
+                self.log(f"[{task.id}] PR #{pr_number} left as draft until {', '.join(open_dependencies)} merge")
+                return
             self.github.mark_ready(pr_number)
             self.log(f"[{task.id}] PR #{pr_number} marked ready for review")
         except Exception as exc:  # noqa: BLE001
@@ -299,21 +316,37 @@ class Orchestrator:
         if state.pr_number is not None:
             return
         branch = self.worktrees.branch_for(task.id)
-        existing = self.github.find_open_pr(branch, self.config.git.base_branch)
+        existing = self.github.find_open_pr(branch)
         if existing:
             self.state.update(task.id, pr_number=existing.number, pr_url=existing.url)
             self.log(f"[{task.id}] reusing PR #{existing.number}")
             return
-        dependency_prs = [n for d in task.depends_on if (n := self.state.get(d).pr_number) is not None]
+        stacked = self._stack_target(task)
+        if stacked:
+            base, stacked_on, dependency_prs = stacked[0], stacked[0], [stacked[1].number]
+        else:
+            base, stacked_on = self.config.git.base_branch, None
+            dependency_prs = [n for d in task.depends_on if (n := self.state.get(d).pr_number) is not None]
         pr = self.github.create_pr(
             branch=branch,
-            base=self.config.git.base_branch,
+            base=base,
             title=task.title,
-            body=pr_body(task, summary, state.issue_number, dependency_prs),
+            body=pr_body(task, summary, state.issue_number, dependency_prs, stacked_on),
             cwd=path,
         )
         self.state.update(task.id, pr_number=pr.number, pr_url=pr.url)
         self.log(f"[{task.id}] PR #{pr.number} {pr.url}")
+
+    def _stack_target(self, task: Task) -> tuple[str, Ref] | None:
+        """Stack the PR on its dependency's branch when there is exactly one dependency whose PR
+        is still open (into any branch, so chains stack too). Returns (branch, dependency PR)."""
+        if len(task.depends_on) != 1:
+            return None
+        dependency_branch = self.worktrees.branch_for(task.depends_on[0])
+        dependency_pr = self.github.find_open_pr(dependency_branch)
+        if dependency_pr is None:
+            return None  # already merged (or never published): nothing to stack on
+        return dependency_branch, dependency_pr
 
     def _add_cost(self, task_id: str, cost: float) -> None:
         self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)

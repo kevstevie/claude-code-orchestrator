@@ -12,10 +12,12 @@
 ccorch plan "목표"      → plan.json  (읽기 전용 플래너가 작업을 나눔, 사람이 검토)
 ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_parallel개 동시)
   작업마다:
-    1. 워크트리 .ccorch/worktrees/<id>, 브랜치 ccorch/<id> 생성 (선행 작업 브랜치를 병합)
+    1. 워크트리 .ccorch/worktrees/<id>, 브랜치 ccorch/<id> 생성 (선행 작업 브랜치를 병합,
+       이전 시도가 푸시한 브랜치가 로컬에 없으면 원격에서 복원)
     2. [github] 이슈 생성 (이미 있으면 재사용)
     3. 작업 에이전트 실행: claude -p (편집 권한)
-    4. 변경 사항 커밋, [github] 푸시와 PR 생성 ("Closes #이슈")
+    4. 변경 사항 커밋, [github] 푸시와 PR 생성 ("Closes #이슈").
+       선행 작업이 하나이고 그 PR이 열려 있으면 선행 브랜치를 base로 쌓아서 이 작업의 변경만 보이게 함
     5. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
        변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 리뷰
        (max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
@@ -87,7 +89,7 @@ depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시
 | `ccorch plan GOAL [-o plan.json] [--max-tasks N] [--force]` | 플래너로 계획 작성. 응답을 쓸 수 없으면 `.ccorch/planner-output.txt`에 원문 저장 |
 | `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도. `needs_human` 작업은 `--only`로 이름을 지정할 때만 다시 시도 |
 | `ccorch status` | 마지막 실행 상태 |
-| `ccorch reset ID ...` | 작업을 pending으로 되돌림 (성공한 작업도 다시 실행하게 할 때) |
+| `ccorch reset ID ...` | 작업을 pending으로 되돌리고 커밋 기록을 지움. 다음 실행은 원격 브랜치를 복원하지 않으므로, 완전히 새로 시작하려면 로컬과 원격의 `ccorch/<id>` 브랜치도 지웁니다 |
 
 종료 코드: 모든 작업 성공 0, 실패나 사람 확인 필요 1, 설정이나 계획 오류 2.
 
@@ -119,7 +121,7 @@ enabled = false           # true면 작업마다 이슈와 PR 생성
 # repo = "owner/name"     # 기본값: gh가 현재 폴더에서 추론
 labels = ["ccorch"]
 draft = true
-ready_when_approved = false   # true면 리뷰 승인 후 draft PR을 준비 완료로 표시 (병합은 사람이)
+ready_when_approved = false   # true면 리뷰 승인 후 draft PR을 준비 완료로 표시 (review.enabled 필요, 병합은 사람이)
 
 [review]
 enabled = true
@@ -149,8 +151,9 @@ allowed_tools = ["Read", "Glob", "Grep"]
 
 ## 알려진 한계
 
-- 선행 작업이 있는 작업의 PR은 선행 작업이 병합되기 전까지 선행 작업의 변경까지 함께 보여 줍니다.
-- 로컬 작업 브랜치를 지우면 원격 브랜치에서 다시 만들지 않고 새로 시작합니다.
+- 쌓인 PR은 선행 PR이 병합된 뒤 기본 브랜치로 옮겨지고 나서 병합해야 "Closes #이슈"가 동작합니다. 선행 PR을 squash 병합하면 쌓인 PR에 선행 커밋이 다시 보이거나 충돌할 수 있어, 기본 브랜치를 한 번 병합해 줘야 할 수 있습니다.
+- 선행 작업이 둘 이상인 작업의 PR은 기본 브랜치를 대상으로 열리므로, 선행 PR이 병합되기 전까지 그 변경도 diff에 함께 보입니다.
+- 기본값에서는 리뷰에서 승인된 PR도 draft로 남습니다. `github.ready_when_approved = true`면 준비 완료로 표시하되, 선행 PR이 아직 열려 있으면 건너뜁니다. 병합은 항상 사람이 합니다.
 - 플래너는 저장소 루트에서 실행됩니다. 도구 차단에 의존하며, 혹시 파일이 바뀌어도 하네스가 되돌리지는 않습니다.
 - 실제 `claude` CLI로 끝까지 돌리는 테스트는 CI에 없습니다. 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다.
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 from pathlib import Path
 from typing import Iterable, Sequence
@@ -10,6 +11,7 @@ from .config import GitConfig
 from .proc import CommandError, CommandRunner
 
 START_REF_PREFIX = "refs/ccorch/start/"
+FETCH_TIMEOUT_SECONDS = 60
 
 
 class WorktreeError(RuntimeError):
@@ -43,8 +45,8 @@ class WorktreeManager:
         return f"{START_REF_PREFIX}{task_id}"
 
     # -- git helpers --------------------------------------------------------
-    def _git(self, args: Sequence[str], cwd: Path | None = None, check: bool = True):
-        result = self.runner.run(["git", *args], cwd=cwd or self.repo_root)
+    def _git(self, args: Sequence[str], cwd: Path | None = None, check: bool = True, **run_options):
+        result = self.runner.run(["git", *args], cwd=cwd or self.repo_root, **run_options)
         if check:
             try:
                 result.check()
@@ -87,12 +89,22 @@ class WorktreeManager:
         return branch == self.branch_for(task_id)
 
     # -- lifecycle ----------------------------------------------------------
-    def create(self, task_id: str, merge_branches: Sequence[str] = ()) -> Path:
+    def create(
+        self,
+        task_id: str,
+        merge_branches: Sequence[str] = (),
+        *,
+        restore_from_remote: bool = False,
+        start_commit: str | None = None,
+    ) -> Path:
         """Return the task's worktree, creating it if needed.
 
         A new task branch starts from the base branch with `merge_branches` (the branches of the
         tasks it depends on) merged in. An existing task branch is checked out as it is, so work
-        from an earlier attempt is never thrown away.
+        from an earlier attempt is never thrown away. With `restore_from_remote`, a task branch
+        that only the remote still has (for example after the local branch was deleted) is
+        restored from there. `start_commit` is where an earlier attempt's branch started; it keeps
+        the task's own diff correct when the start ref has to be recreated.
         """
         path = self.path_for(task_id)
         branch = self.branch_for(task_id)
@@ -105,11 +117,17 @@ class WorktreeManager:
                 )
             self._git(["worktree", "prune"])
             path.parent.mkdir(parents=True, exist_ok=True)
-            if self._ref_exists(f"refs/heads/{branch}"):
-                self._git(["worktree", "add", str(path), branch])
+            local = self._ref_exists(f"refs/heads/{branch}")
+            remote_ref = None
+            if not local and restore_from_remote:
+                remote_ref = self._fetch_remote_branch(branch)
+            if local or remote_ref:
+                if local:
+                    self._git(["worktree", "add", str(path), branch])
+                else:
+                    self._git(["worktree", "add", "--track", "-b", branch, str(path), remote_ref])
                 if not self._ref_exists(self._start_ref(task_id)):
-                    base = self._git(["merge-base", self.config.base_branch, branch]).stdout.strip()
-                    self._git(["update-ref", self._start_ref(task_id), base])
+                    self._git(["update-ref", self._start_ref(task_id), self._recover_start(branch, start_commit)])
                 return path
             self._git(["worktree", "add", "-b", branch, str(path), self.config.base_branch])
             for other in merge_branches:
@@ -122,6 +140,36 @@ class WorktreeManager:
             start = self._git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
             self._git(["update-ref", self._start_ref(task_id), start])
             return path
+
+    def _recover_start(self, branch: str, start_commit: str | None) -> str:
+        """The start point of an existing branch whose start ref is gone."""
+        if start_commit and self._git(
+            ["merge-base", "--is-ancestor", start_commit, branch], check=False
+        ).ok:
+            return start_commit
+        # best effort: without a recorded start, merged dependency work counts as the task's own
+        return self._git(["merge-base", self.config.base_branch, branch]).stdout.strip()
+
+    def _fetch_remote_branch(self, branch: str) -> str | None:
+        """Fetch the task branch from the remote; return its remote-tracking ref, or None when the
+        remote does not have it. Any other failure (offline, auth) raises instead of silently
+        starting over, because a fresh branch could not be pushed over the remote one later."""
+        remote = self.config.remote
+        if not self._git(["remote", "get-url", remote], check=False).ok:
+            return None  # no remote configured: nothing to restore from
+        tracking = f"refs/remotes/{remote}/{branch}"
+        fetched = self._git(
+            ["fetch", "--quiet", "--no-tags", remote, f"+refs/heads/{branch}:{tracking}"],
+            check=False,
+            timeout=FETCH_TIMEOUT_SECONDS,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+        )
+        if fetched.ok:
+            return tracking
+        detail = (fetched.stderr or fetched.stdout).strip()
+        if "couldn't find remote ref" in detail.lower():
+            return None
+        raise WorktreeError(f"could not fetch {branch} from {remote}: {detail or 'no output'}")
 
     def _discard(self, task_id: str) -> None:
         """Remove a half-created worktree together with its branch and start ref."""
