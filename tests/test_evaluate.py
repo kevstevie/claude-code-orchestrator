@@ -323,4 +323,4 @@ def test_cli_eval_run_records_results(tmp_path, capsys, monkeypatch):
     assert code == 0, capsys.readouterr()
     row = json.loads((tmp_path / "out" / "r.jsonl").read_text())
     assert row["passed"] and row["run_id"] and Path(row["trial_dir"]) == tmp_path / "out" / "r-trials" / "calc" / "baseline" / "1"
-    assert "summarize" not in capsys.readouterr().out
+    assert f"ccorch eval report out/r.jsonl --run-id {row['run_id']}" in capsys.readouterr().out

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import shutil
 import sys
@@ -15,6 +16,7 @@ from typing import Sequence
 from . import __version__
 from .agent import ClaudeAgent, Usage
 from .bench import BenchCase, BenchError, CaseCheck, check_case, load_bench
+from .evalreport import ResultsError, build_report, load_results, render_markdown
 from .evaluate import CONDITION_NAMES, EvalSettings, parse_condition, run_eval, trial_schedule
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
@@ -114,6 +116,15 @@ def build_parser() -> argparse.ArgumentParser:
                            "(max_total_cost_usd for the harness, --max-budget-usd for the baseline's single run)")
     erun.add_argument("--dry-run", action="store_true", help="only list the trials")
     erun.set_defaults(func=cmd_eval_run)
+    ereport = eval_sub.add_parser(
+        "report", help="summarize eval run results: pass rate, cost, time, cache hits, and each condition "
+                       "against the baseline with 95%% bootstrap intervals"
+    )
+    ereport.add_argument("results", nargs="+", help="JSON lines files written by `ccorch eval run`")
+    ereport.add_argument("--baseline", default="baseline", help="the condition to compare with (default: %(default)s)")
+    ereport.add_argument("--run-id", help="only the rows of this run")
+    ereport.add_argument("--json", action="store_true", help="print the report as JSON instead of Markdown")
+    ereport.set_defaults(func=cmd_eval_report)
     return parser
 
 
@@ -474,10 +485,28 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
     passed = sum(r.passed for r in results)
     broken = sum(1 for r in results if r.infra_error)
     print(f"\n{passed} of {len(results)} trial(s) passed; results appended to {out}")
+    print(f"summarize with: ccorch eval report {out} --run-id {run_id}")
     if broken:
         print(f"{broken} trial(s) broke for reasons outside the agents (infra_error); "
               "they say nothing about the conditions", file=sys.stderr)
         return 1
+    return 0
+
+
+def cmd_eval_report(args: argparse.Namespace) -> int:
+    try:
+        rows = load_results(args.results, run_id=args.run_id)
+    except ResultsError as exc:
+        print(f"results error: {exc}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("no results to report" + (f" for run {args.run_id}" if args.run_id else ""), file=sys.stderr)
+        return 2
+    report = build_report(rows, baseline=args.baseline)
+    if args.json:
+        print(json.dumps(report, indent=2, ensure_ascii=False))
+    else:
+        print(render_markdown(report), end="")
     return 0
 
 
