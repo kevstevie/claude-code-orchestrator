@@ -57,3 +57,72 @@ def test_example_plan_is_valid(capsys):
 
     example = Path(__file__).resolve().parents[1] / "examples" / "plan.toml"
     assert main(["show", str(example)]) == 0
+
+
+def _write_plan(path):
+    path.write_text(
+        'goal = "g"\n[[tasks]]\nid = "a"\ntitle = "A"\nprompt = "p"\n'
+        '[[tasks]]\nid = "b"\ntitle = "B"\nprompt = "p"\ndepends_on = ["a"]\n'
+    )
+    return path
+
+
+def test_run_dry_run(tmp_path, capsys):
+    plan = _write_plan(tmp_path / "plan.toml")
+    assert main(["run", str(plan), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "would run 2 task(s)" in out and "- b: B" in out
+
+
+def test_run_and_status_with_fake_claude(repo, monkeypatch, capsys):
+    import sys
+    from pathlib import Path
+
+    fake = Path(repo.parent / "fake_claude.py")
+    fake.write_text(
+        "import json, sys, pathlib\n"
+        "prompt = sys.stdin.read()\n"
+        "tid = [l.split(': ',1)[1] for l in prompt.splitlines() if l.startswith('Task ID: ')][0]\n"
+        "pathlib.Path(tid + '.txt').write_text(tid)\n"
+        "print(json.dumps({'type':'result','is_error':False,'result':'done '+tid,"
+        "'session_id':'s','total_cost_usd':0.5,'num_turns':1}))\n"
+    )
+    config = repo.parent / "orchestrator.toml"
+    config.write_text(f'[agent]\ncommand = ["{sys.executable}", "{fake}"]\n[review]\nenabled = false\n')
+    plan = _write_plan(repo.parent / "plan.toml")
+    monkeypatch.chdir(repo)
+    assert main(["-c", str(config), "run", str(plan)]) == 0
+    assert "succeeded: 2" in capsys.readouterr().out
+    assert main(["-c", str(config), "status"]) == 0
+    out = capsys.readouterr().out
+    assert "a" in out and "succeeded" in out and "$  0.50" in out
+    assert main(["-c", str(config), "reset", "a"]) == 0
+    assert "a: pending" in capsys.readouterr().out
+    assert main(["-c", str(config), "reset", "nope"]) == 2
+
+
+def test_dry_run_rejects_unknown_ids(tmp_path, capsys):
+    plan = _write_plan(tmp_path / "plan.toml")
+    assert main(["run", str(plan), "--dry-run", "--only", "zzz"]) == 2
+    assert "unknown task id" in capsys.readouterr().err
+
+
+def test_status_with_corrupt_state(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    (repo / ".ccorch").mkdir()
+    (repo / ".ccorch" / "state.json").write_text("{oops")
+    assert main(["status"]) == 2
+    assert "corrupt" in capsys.readouterr().err
+
+
+def test_status_without_runs(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    assert main(["status"]) == 0
+    assert "no runs yet" in capsys.readouterr().out
+
+
+def test_run_outside_git_repo(tmp_path, monkeypatch, capsys):
+    plan = _write_plan(tmp_path / "plan.toml")
+    monkeypatch.chdir(tmp_path)
+    assert main(["run", str(plan)]) == 2
+    assert "git repository" in capsys.readouterr().err
