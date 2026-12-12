@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import threading
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Iterator
 
 
 class TaskStatus(str, Enum):
@@ -57,6 +59,30 @@ class TaskState:
         return cls(**values)
 
 
+class StateError(RuntimeError):
+    pass
+
+
+class RunLocked(StateError):
+    pass
+
+
+@contextmanager
+def run_lock(state_dir: Path | str) -> Iterator[None]:
+    """Hold an exclusive lock for the duration of a run, so two runs never share worktrees."""
+    path = Path(state_dir) / "run.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w") as fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RunLocked(f"another ccorch run holds {path}") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
+
 class StateStore:
     """JSON file of TaskState records. Thread-safe; writes are atomic."""
 
@@ -65,8 +91,12 @@ class StateStore:
         self._lock = threading.RLock()
         self._tasks: dict[str, TaskState] = {}
         if self.path.exists():
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-            for item in data.get("tasks", []):
+            try:
+                data = json.loads(self.path.read_text(encoding="utf-8"))
+                items = data["tasks"]
+            except (json.JSONDecodeError, KeyError, TypeError) as exc:
+                raise StateError(f"state file {self.path} is corrupt ({exc}); move it away to start fresh") from exc
+            for item in items:
                 state = TaskState.from_dict(item)
                 self._tasks[state.id] = state
 
@@ -101,5 +131,8 @@ class StateStore:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = {"tasks": [s.to_dict() for s in self._tasks.values()]}
             tmp = self.path.with_suffix(self.path.suffix + ".tmp")
-            tmp.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+            with tmp.open("w", encoding="utf-8") as fh:
+                fh.write(json.dumps(payload, indent=2) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
             os.replace(tmp, self.path)

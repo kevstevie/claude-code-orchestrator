@@ -1,5 +1,4 @@
 import threading
-import time
 from pathlib import Path
 
 import pytest
@@ -56,22 +55,25 @@ def test_runs_all_tasks_in_dependency_order(repo):
 
 
 def test_independent_tasks_run_in_parallel(repo):
+    # two agents must be inside the agent call at the same time for the barrier to open
+    barrier = threading.Barrier(2, timeout=10)
     active, peak, lock = [0], [0], threading.Lock()
 
-    def slow(task_id, prompt, cwd, args):
+    def together(task_id, prompt, cwd, args):
         with lock:
             active[0] += 1
             peak[0] = max(peak[0], active[0])
-        time.sleep(0.3)
+        if task_id in ("a", "b"):
+            barrier.wait()
         Path(cwd, f"{task_id}.txt").write_text("x")
         with lock:
             active[0] -= 1
         return "ok"
 
     plan = make_plan(("a", []), ("b", []), ("c", []))
-    orch, _ = build(repo, plan, slow, config_from_dict({"max_parallel": 2}))
+    orch, _ = build(repo, plan, together, config_from_dict({"max_parallel": 2}))
     assert orch.run().ok
-    assert peak[0] == 2
+    assert peak[0] == 2  # never more than max_parallel
 
 
 def test_failure_skips_dependents_but_not_independent_tasks(repo):
@@ -138,3 +140,74 @@ def test_stale_running_state_is_retried(repo):
     orch.state.sync(["a"])
     orch.state.update("a", status=TaskStatus.RUNNING)
     assert orch.run().succeeded == ["a"]
+
+
+def test_dependent_task_that_changes_nothing_fails(repo):
+    def behaviour(task_id, prompt, cwd, args):
+        if task_id == "a":
+            Path(cwd, "a.txt").write_text("x")
+        return "ok"
+
+    orch, _ = build(repo, make_plan(("a", []), ("b", ["a"])), behaviour)
+    summary = orch.run()
+    assert summary.succeeded == ["a"] and summary.failed == ["b"]
+    assert "without changing" in orch.state.get("b").error
+
+
+def test_retry_discards_uncommitted_leftovers_and_resumes(repo):
+    attempts = []
+
+    def behaviour(task_id, prompt, cwd, args):
+        attempts.append((prompt, args))
+        if len(attempts) == 1:
+            Path(cwd, "junk.txt").write_text("half-done")
+            return False, "crashed"
+        Path(cwd, "real.txt").write_text("done")
+        return "ok"
+
+    plan = make_plan(("a", []))
+    orch, _ = build(repo, plan, behaviour)
+    assert orch.run().failed == ["a"]
+    assert orch.run().ok
+    path = orch.worktrees.path_for("a")
+    files = git(path, "ls-files").split()
+    assert "real.txt" in files and "junk.txt" not in files
+    retry_prompt, retry_args = attempts[1]
+    assert retry_prompt.startswith("This is a retry") and "crashed" in retry_prompt
+    assert retry_args[retry_args.index("--resume") + 1] == "sess-1"
+
+
+def test_needs_human_waits_until_named_or_reset(repo):
+    plan = make_plan(("a", []), ("b", ["a"]))
+    orch, runner = build(repo, plan)
+    orch.state.sync(plan.ids)
+    orch.state.update("a", status=TaskStatus.NEEDS_HUMAN)
+    summary = orch.run()
+    assert summary.needs_human == ["a"] and summary.skipped == ["b"]
+    assert runner.claude_calls == []
+    summary = orch.run(only=["a", "b"])
+    assert summary.ok
+
+
+def test_two_runs_cannot_overlap(repo):
+    from ccorch.state import RunLocked, run_lock
+
+    plan = make_plan(("a", []))
+    orch, _ = build(repo, plan)
+    with run_lock(orch.state.path.parent):
+        with pytest.raises(RunLocked):
+            orch.run()
+    assert orch.run().ok
+
+
+def test_agent_commits_by_itself(repo):
+    def behaviour(task_id, prompt, cwd, args):
+        Path(cwd, "self.txt").write_text("x")
+        git(cwd, "add", "-A")
+        git(cwd, "commit", "-q", "-m", "agent commit")
+        return "ok"
+
+    orch, _ = build(repo, make_plan(("a", [])), behaviour)
+    assert orch.run().ok
+    path = orch.worktrees.path_for("a")
+    assert orch.state.get("a").commit == git(path, "rev-parse", "HEAD").strip()

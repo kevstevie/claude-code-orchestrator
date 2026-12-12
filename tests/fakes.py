@@ -57,7 +57,7 @@ class FakeClaude:
         args = tuple(str(a) for a in args)
         if args[0] != "claude":
             return self.real.run(args, cwd=cwd, input=input, timeout=timeout, env=env)
-        prompt = args[args.index("-p") + 1]
+        prompt = input or ""
         task_id = None
         for line in prompt.splitlines():
             if line.startswith("Task ID: "):

@@ -135,6 +135,18 @@ class WorktreeManager:
     def has_changes(self, path: Path) -> bool:
         return bool(self._git(["status", "--porcelain"], cwd=path).stdout.strip())
 
+    def discard_uncommitted(self, path: Path) -> bool:
+        """Drop uncommitted edits (e.g. left by an agent that crashed). Returns True if any existed."""
+        if not self.has_changes(path):
+            return False
+        self._git(["merge", "--abort"], cwd=path, check=False)
+        self._git(["reset", "-q", "--hard", "HEAD"], cwd=path)
+        self._git(["clean", "-q", "-fd"], cwd=path)
+        return True
+
+    def head(self, path: Path) -> str:
+        return self._git(["rev-parse", "HEAD"], cwd=path).stdout.strip()
+
     def commit_all(self, path: Path, message: str) -> str | None:
         """Stage and commit everything; returns the new commit sha, or None if nothing changed."""
         if not self.has_changes(path):

@@ -81,7 +81,7 @@ def test_run_and_status_with_fake_claude(repo, monkeypatch, capsys):
     fake = Path(repo.parent / "fake_claude.py")
     fake.write_text(
         "import json, sys, pathlib\n"
-        "prompt = sys.argv[sys.argv.index('-p') + 1]\n"
+        "prompt = sys.stdin.read()\n"
         "tid = [l.split(': ',1)[1] for l in prompt.splitlines() if l.startswith('Task ID: ')][0]\n"
         "pathlib.Path(tid + '.txt').write_text(tid)\n"
         "print(json.dumps({'type':'result','is_error':False,'result':'done '+tid,"
@@ -96,6 +96,23 @@ def test_run_and_status_with_fake_claude(repo, monkeypatch, capsys):
     assert main(["-c", str(config), "status"]) == 0
     out = capsys.readouterr().out
     assert "a" in out and "succeeded" in out and "$  0.50" in out
+    assert main(["-c", str(config), "reset", "a"]) == 0
+    assert "a: pending" in capsys.readouterr().out
+    assert main(["-c", str(config), "reset", "nope"]) == 2
+
+
+def test_dry_run_rejects_unknown_ids(tmp_path, capsys):
+    plan = _write_plan(tmp_path / "plan.toml")
+    assert main(["run", str(plan), "--dry-run", "--only", "zzz"]) == 2
+    assert "unknown task id" in capsys.readouterr().err
+
+
+def test_status_with_corrupt_state(repo, monkeypatch, capsys):
+    monkeypatch.chdir(repo)
+    (repo / ".ccorch").mkdir()
+    (repo / ".ccorch" / "state.json").write_text("{oops")
+    assert main(["status"]) == 2
+    assert "corrupt" in capsys.readouterr().err
 
 
 def test_status_without_runs(repo, monkeypatch, capsys):

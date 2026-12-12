@@ -9,7 +9,7 @@ from typing import Callable, Sequence
 
 from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, task_prompt
 from .config import Config
-from .state import StateStore, TaskStatus
+from .state import StateStore, TaskStatus, run_lock
 from .tasks import Plan, Task
 from .worktree import WorktreeManager
 
@@ -53,9 +53,13 @@ class Orchestrator:
     # -- public API ---------------------------------------------------------
     def run(self, only: Sequence[str] | None = None) -> RunSummary:
         selected = self._selection(only)
+        with run_lock(self.state.path.parent):
+            return self._run(selected, explicit=bool(only))
+
+    def _run(self, selected: set[str], explicit: bool) -> RunSummary:
         self.state.sync(self.plan.ids)
-        self.worktrees.ensure_ignored()
-        self._reset_interrupted(selected)
+        self.worktrees.ensure_ignored(extra_dirs=[self.config.state_dir])
+        self._reset_interrupted(selected, explicit)
 
         in_flight: dict[Future, str] = {}
         with ThreadPoolExecutor(max_workers=self.config.max_parallel) as pool:
@@ -67,7 +71,7 @@ class Orchestrator:
                 for task in self.plan.ready_tasks(done=done_ids, excluded=finished_ids | busy):
                     if task.id not in selected or len(in_flight) >= self.config.max_parallel:
                         continue
-                    self.state.update(task.id, status=TaskStatus.RUNNING, error=None)
+                    self.state.update(task.id, status=TaskStatus.RUNNING)
                     self.log(f"[{task.id}] started")
                     in_flight[pool.submit(self._execute_safely, task)] = task.id
                 if not in_flight:
@@ -104,12 +108,22 @@ class Orchestrator:
             raise KeyError(f"unknown task id(s): {', '.join(unknown)}")
         return set(only)
 
-    def _reset_interrupted(self, selected: set[str]) -> None:
-        """A task left RUNNING by a crashed run, or FAILED/SKIPPED earlier, is retried."""
-        retry = (TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.SKIPPED)
+    def _reset_interrupted(self, selected: set[str], explicit: bool) -> None:
+        """Decide what this run retries.
+
+        RUNNING left by a crashed run, FAILED and SKIPPED are retried. NEEDS_HUMAN waits for a
+        person and is only retried when named with --only (or after `ccorch reset`).
+        """
+        retry = {TaskStatus.RUNNING, TaskStatus.FAILED, TaskStatus.SKIPPED}
+        if explicit:
+            retry.add(TaskStatus.NEEDS_HUMAN)
         for s in self.state.all():
-            if s.id in selected and s.status in retry:
+            if s.status == TaskStatus.RUNNING and s.id not in selected:
+                self.state.update(s.id, status=TaskStatus.PENDING)  # stale from a crash
+            elif s.id in selected and s.status in retry:
                 self.state.update(s.id, status=TaskStatus.PENDING)
+            elif s.id in selected and explicit and s.status == TaskStatus.SUCCEEDED:
+                self.log(f"[{s.id}] already succeeded; use `ccorch reset {s.id}` to run it again")
 
     def _skip_blocked(self, selected: set[str]) -> None:
         blocking = (TaskStatus.FAILED, TaskStatus.SKIPPED, TaskStatus.NEEDS_HUMAN)
@@ -127,9 +141,11 @@ class Orchestrator:
             if self.state.get(task_id).status != TaskStatus.PENDING:
                 continue
             for dep in task.depends_on:
-                if dep not in selected and self.state.get(dep).status != TaskStatus.SUCCEEDED:
-                    self.state.update(task_id, status=TaskStatus.SKIPPED, error=f"dependency {dep} not run")
-                    self.log(f"[{task_id}] skipped: dependency {dep} has not succeeded")
+                dep_status = self.state.get(dep).status
+                if dep not in selected and dep_status != TaskStatus.SUCCEEDED:
+                    reason = f"dependency {dep} is {dep_status.value} and not part of this run"
+                    self.state.update(task_id, status=TaskStatus.SKIPPED, error=reason)
+                    self.log(f"[{task_id}] skipped: {reason}")
                     break
 
     # -- per-task work ------------------------------------------------------
@@ -149,25 +165,43 @@ class Orchestrator:
             worktree=str(path),
             attempts=previous.attempts + 1,
         )
+        prompt = task_prompt(task, self.plan.goal)
+        if previous.attempts:
+            # Uncommitted edits from a crashed or failed attempt are not trusted; committed work is kept.
+            if self.worktrees.discard_uncommitted(path):
+                self.log(f"[{task.id}] discarded uncommitted changes from the previous attempt")
+            prompt = retry_note(previous.error) + prompt
 
         result = self.agent.run(
-            task_prompt(task, self.plan.goal),
+            prompt,
             cwd=path,
+            resume=previous.session_id,
             append_system_prompt=WORKER_SYSTEM_PROMPT,
         )
         self._add_cost(task.id, result.cost_usd)
+        if result.session_id:
+            self.state.update(task.id, session_id=result.session_id)
         if not result.ok:
             raise TaskFailed(f"agent failed: {result.error}")
-        self.state.update(task.id, session_id=result.session_id, summary=result.text[-4000:])
+        self.state.update(task.id, summary=result.text[-4000:])
 
-        commit = self.worktrees.commit_all(path, commit_message(task, result.text))
-        if commit is None and self.worktrees.commits_ahead(path) == 0:
+        self.worktrees.commit_all(path, commit_message(task, result.text))
+        if self.worktrees.commits_ahead(path) == 0:
             raise TaskFailed("agent finished without changing any files")
-        self.state.update(task.id, commit=commit or self.state.get(task.id).commit)
-        self.state.update(task.id, status=TaskStatus.SUCCEEDED)
+        # the agent may also have committed by itself, so record HEAD rather than our own commit
+        self.state.update(task.id, commit=self.worktrees.head(path))
+        self.state.update(task.id, status=TaskStatus.SUCCEEDED, error=None)
 
     def _add_cost(self, task_id: str, cost: float) -> None:
         self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)
+
+
+def retry_note(error: str | None) -> str:
+    reason = f" It failed with: {error.strip()[:500]}" if error else ""
+    return (
+        "This is a retry: a previous attempt at this task did not finish." + reason + " Work already "
+        "committed on this branch is kept; uncommitted edits from that attempt were discarded.\n\n"
+    )
 
 
 def commit_message(task: Task, summary: str) -> str:

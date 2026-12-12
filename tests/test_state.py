@@ -39,20 +39,40 @@ def test_unknown_fields_are_rejected_and_ignored_on_load(tmp_path):
         raise AssertionError("expected AttributeError")
 
 
-def test_concurrent_updates(tmp_path):
+def test_concurrent_updates_are_not_lost(tmp_path):
+    ids = [f"t{i}" for i in range(4)]
     store = StateStore(tmp_path / "s.json")
-    store.sync(["a"])
+    store.sync(ids)
+    errors = []
 
-    def bump():
-        for _ in range(50):
-            store.update("a", cost_usd=store.get("a").cost_usd)
+    def bump(task_id):
+        try:
+            for n in range(1, 51):
+                store.update(task_id, attempts=n)
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
 
-    threads = [threading.Thread(target=bump) for _ in range(4)]
+    threads = [threading.Thread(target=bump, args=(i,)) for i in ids]
     for t in threads:
         t.start()
     for t in threads:
         t.join()
-    assert StateStore(tmp_path / "s.json").get("a").id == "a"
+    assert errors == []
+    reloaded = StateStore(tmp_path / "s.json")
+    assert [reloaded.get(i).attempts for i in ids] == [50, 50, 50, 50]
+
+
+def test_corrupt_state_file_is_reported(tmp_path):
+    from ccorch.state import StateError
+
+    path = tmp_path / "s.json"
+    path.write_text("{not json")
+    try:
+        StateStore(path)
+    except StateError as exc:
+        assert "corrupt" in str(exc)
+    else:
+        raise AssertionError("expected StateError")
 
 
 def test_finished_statuses():

@@ -12,7 +12,7 @@ from .agent import ClaudeAgent
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .orchestrator import Orchestrator, state_path
 from .proc import CommandRunner, SubprocessRunner
-from .state import StateStore
+from .state import StateError, StateStore, TaskStatus
 from .tasks import Plan, PlanError, load_plan
 from .worktree import WorktreeError, WorktreeManager
 
@@ -41,12 +41,22 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = sub.add_parser("run", help="run the plan's tasks with Claude Code agents")
     run.add_argument("plan", help="plan file (.toml or .json)")
-    run.add_argument("--only", nargs="+", metavar="TASK", help="run only these task ids")
+    run.add_argument(
+        "--only",
+        nargs="+",
+        metavar="TASK",
+        help="limit the run to these task ids (failed and needs_human ones are retried; "
+        "succeeded ones are not rerun, see `ccorch reset`)",
+    )
     run.add_argument("--dry-run", action="store_true", help="print what would run and exit")
     run.set_defaults(func=cmd_run)
 
     status = sub.add_parser("status", help="show the state of the last run")
     status.set_defaults(func=cmd_status)
+
+    reset = sub.add_parser("reset", help="mark tasks as pending so the next run does them again")
+    reset.add_argument("tasks", nargs="+", metavar="TASK")
+    reset.set_defaults(func=cmd_reset)
     return parser
 
 
@@ -102,10 +112,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     config = load_config(args.config)
     plan = load_plan(args.plan)
     if args.dry_run:
-        print(f"would run {len(args.only or plan.ids)} task(s) with max_parallel={config.max_parallel}:")
-        for task in plan.topological_order():
-            if not args.only or task.id in args.only:
-                print(f"  - {task.id}: {task.title}")
+        unknown = [t for t in (args.only or []) if t not in plan.ids]
+        if unknown:
+            print(f"error: unknown task id(s): {', '.join(unknown)}", file=sys.stderr)
+            return 2
+        chosen = [t for t in plan.topological_order() if not args.only or t.id in args.only]
+        print(f"would run {len(chosen)} task(s) with max_parallel={config.max_parallel}:")
+        for task in chosen:
+            print(f"  - {task.id}: {task.title}")
         return 0
     orchestrator = build_orchestrator(config, plan)
     try:
@@ -128,6 +142,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("no runs yet")
         return 0
     states = StateStore(path).all()
+    if not states:
+        print("no runs yet")
+        return 0
     width = max(len(s.id) for s in states)
     for s in states:
         extra = []
@@ -136,6 +153,20 @@ def cmd_status(args: argparse.Namespace) -> int:
         if s.error:
             extra.append(s.error.splitlines()[0][:100])
         print(f"{s.id:<{width}}  {s.status.value:<11}  ${s.cost_usd:>6.2f}  {'  '.join(extra)}")
+    return 0
+
+
+def cmd_reset(args: argparse.Namespace) -> int:
+    config = load_config(args.config)
+    store = StateStore(state_path(repo_root(SubprocessRunner()), config))
+    known = {s.id for s in store.all()}
+    unknown = [t for t in args.tasks if t not in known]
+    if unknown:
+        print(f"error: no state for task(s): {', '.join(unknown)}", file=sys.stderr)
+        return 2
+    for task_id in args.tasks:
+        store.update(task_id, status=TaskStatus.PENDING, error=None)
+        print(f"{task_id}: pending")
     return 0
 
 
@@ -152,6 +183,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except WorktreeError as exc:
         print(f"git error: {exc}", file=sys.stderr)
+        return 2
+    except StateError as exc:
+        print(f"state error: {exc}", file=sys.stderr)
         return 2
 
 
