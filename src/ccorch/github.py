@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,9 +43,41 @@ class GitHubClient:
         return result.stdout
 
     def ensure_labels(self) -> None:
+        """Create configured labels that do not exist yet (needs no label rights when all exist)."""
+        if not self.config.labels:
+            return
+        existing = {item["name"] for item in self._json(["label", "list", "--limit", "500", "--json", "name"])}
         for label in self.config.labels:
-            self._gh(["label", "create", label, "--force", "--color", "5319e7",
-                      "--description", "Created by claude-code-orchestrator"])
+            if label not in existing:
+                self._gh(["label", "create", label, "--color", "5319e7",
+                          "--description", "Created by claude-code-orchestrator"])
+
+    def _json(self, args: Sequence[str]) -> list[dict]:
+        out = self._gh(args)
+        try:
+            value = json.loads(out or "[]")
+        except json.JSONDecodeError as exc:
+            raise GitHubError(f"unexpected gh output: {out[:200]}") from exc
+        return value if isinstance(value, list) else []
+
+    def find_task_issue(self, task_id: str) -> Ref | None:
+        """An open issue this harness created earlier for the task, found by its body marker."""
+        args = ["issue", "list", "--state", "open", "--limit", "500", "--json", "number,url,body"]
+        if self.config.labels:
+            args += ["--label", self.config.labels[0]]
+        marker = task_marker(task_id)
+        for item in self._json(args):
+            if marker in (item.get("body") or ""):
+                return Ref(number=int(item["number"]), url=item["url"])
+        return None
+
+    def find_open_pr(self, branch: str, base: str) -> Ref | None:
+        items = self._json(
+            ["pr", "list", "--head", branch, "--base", base, "--state", "open", "--json", "number,url"]
+        )
+        if items:
+            return Ref(number=int(items[0]["number"]), url=items[0]["url"])
+        return None
 
     def create_issue(self, title: str, body: str) -> Ref:
         args = ["issue", "create", "--title", title, "--body-file", "-"]
@@ -73,11 +106,12 @@ def _ref(stdout: str) -> Ref:
     raise GitHubError(f"could not find an issue/PR URL in gh output: {stdout.strip()[:200]}")
 
 
-MARKER = "<!-- ccorch -->"
+def task_marker(task_id: str) -> str:
+    return f"<!-- ccorch:task={task_id} -->"
 
 
 def issue_body(task: Task, goal: str = "") -> str:
-    lines = [MARKER]
+    lines = [task_marker(task.id)]
     if goal:
         lines += [f"**Goal:** {goal}", ""]
     lines += ["## Task", "", task.prompt]
@@ -90,7 +124,7 @@ def issue_body(task: Task, goal: str = "") -> str:
 
 
 def pr_body(task: Task, summary: str, issue_number: int | None, dependency_prs: Sequence[int] = ()) -> str:
-    lines = [MARKER]
+    lines = [task_marker(task.id)]
     if issue_number:
         lines += [f"Closes #{issue_number}", ""]
     if dependency_prs:

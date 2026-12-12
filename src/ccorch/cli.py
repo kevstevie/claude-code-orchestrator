@@ -167,7 +167,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
         print(f"error: no state for task(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
     for task_id in args.tasks:
-        store.update(task_id, status=TaskStatus.PENDING, error=None)
+        # forget the commit so the next run starts the agent again (committed work stays on the branch)
+        store.update(task_id, status=TaskStatus.PENDING, error=None, commit=None)
         print(f"{task_id}: pending")
     return 0
 

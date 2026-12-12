@@ -85,12 +85,26 @@ class FakeGh:
         self.prs: dict[int, dict] = {}
         self.comments: list[tuple[int, str]] = []
         self.labels: list[str] = []
+        self.fail_next: dict[tuple[str, str], str] = {}
 
     def run(self, args, cwd=None, input=None, timeout=None, env=None):
         args = tuple(str(a) for a in args)
         if args[0] != "gh":
             return self.inner.run(args, cwd=cwd, input=input, timeout=timeout, env=env)
         kind, action = args[1], args[2]
+        if (kind, action) in self.fail_next:
+            return CommandResult(args, 1, "", self.fail_next.pop((kind, action)))
+        if (kind, action) == ("label", "list"):
+            return CommandResult(args, 0, json.dumps([{"name": n} for n in self.labels]), "")
+        if (kind, action) == ("issue", "list"):
+            items = [{"number": n, "url": f"https://github.com/o/r/issues/{n}", "body": i["body"]}
+                     for n, i in self.issues.items()]
+            return CommandResult(args, 0, json.dumps(items), "")
+        if (kind, action) == ("pr", "list"):
+            head = _opt(args, "--head")
+            items = [{"number": n, "url": f"https://github.com/o/r/pull/{n}"}
+                     for n, pr in self.prs.items() if pr["head"] == head]
+            return CommandResult(args, 0, json.dumps(items), "")
         if (kind, action) == ("label", "create"):
             self.labels.append(args[3])
             return CommandResult(args, 0, "", "")

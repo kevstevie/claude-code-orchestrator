@@ -46,9 +46,24 @@ def test_errors_are_wrapped():
         GitHubClient(GitHubConfig(), runner).create_issue("t", "b")
 
 
+def test_ensure_labels_creates_only_missing_ones():
+    calls = []
+
+    def handler(args, cwd, input):
+        calls.append(args)
+        if args[1:3] == ("label", "list"):
+            return 0, '[{"name": "bot"}]'
+        return 0, ""
+
+    GitHubClient(GitHubConfig(labels=("bot", "new")), FakeRunner(handler)).ensure_labels()
+    created = [a[3] for a in calls if a[1:3] == ("label", "create")]
+    assert created == ["new"]
+
+
 def test_bodies():
     task = Task(id="t", title="T", prompt="Do it", depends_on=("a",), acceptance=("works",))
     body = issue_body(task, goal="G")
+    assert "<!-- ccorch:task=t -->" in body
     assert "**Goal:** G" in body and "- [ ] works" in body and "`a`" in body
     pr = pr_body(task, "changed x", 5, dependency_prs=[2])
     assert "Closes #5" in pr and "#2" in pr and "changed x" in pr
@@ -98,7 +113,56 @@ def test_orchestrator_opens_issue_and_pr_per_task(repo, remote):
     branches = git(remote, "branch", "--format=%(refname:short)").split()
     assert {"ccorch/a", "ccorch/b"} <= set(branches)
 
-    # a rerun does not open duplicate issues or PRs
+    # a rerun does not open duplicate issues or PRs, and existing labels are not recreated
     orch.state.update("b", status=TaskStatus.FAILED)
     orch.run()
     assert len(gh.issues) == 2 and len(gh.prs) == 2
+    assert gh.labels == ["ccorch"]
+
+
+def build_publishing(repo, gh_runner):
+    config = config_from_dict({"github": {"enabled": True}, "review": {"enabled": False}})
+    plan = Plan.from_dict({"goal": "demo", "tasks": [{"id": "a", "title": "Task A", "prompt": "do a"}]})
+    return Orchestrator(
+        config=config,
+        plan=plan,
+        state=StateStore(state_path(repo, config)),
+        agent=ClaudeAgent(config.agent, gh_runner),
+        worktrees=WorktreeManager(repo, config.git, gh_runner),
+        github=GitHubClient(config.github, gh_runner, cwd=repo),
+        log=lambda m: None,
+    )
+
+
+def test_lost_state_reuses_existing_issue_and_pr(repo, remote):
+    gh = FakeGh(FakeClaude(SubprocessRunner()))
+    assert build_publishing(repo, gh).run().ok
+    (repo / ".ccorch" / "state.json").unlink()
+    orch = build_publishing(repo, gh)
+    assert orch.run().ok
+    assert len(gh.issues) == 1 and len(gh.prs) == 1
+    assert orch.state.get("a").pr_number == 2 and orch.state.get("a").issue_number == 1
+
+
+def test_publish_failure_retries_without_rerunning_the_agent(repo, remote):
+    fake = FakeClaude(SubprocessRunner())
+    gh = FakeGh(fake)
+    gh.fail_next[("pr", "create")] = "HTTP 502"
+    orch = build_publishing(repo, gh)
+    summary = orch.run()
+    assert summary.failed == ["a"] and "502" in orch.state.get("a").error
+    assert orch.run().ok
+    assert len(fake.claude_calls) == 1  # the agent ran once
+    assert len(gh.prs) == 1
+
+
+def test_reset_forces_a_fresh_agent_run(repo, remote, monkeypatch):
+    from ccorch.cli import main
+
+    fake = FakeClaude(SubprocessRunner())
+    gh = FakeGh(fake)
+    assert build_publishing(repo, gh).run().ok
+    monkeypatch.chdir(repo)
+    assert main(["reset", "a"]) == 0
+    assert build_publishing(repo, gh).run().ok
+    assert len(fake.claude_calls) == 2 and len(gh.prs) == 1
