@@ -24,6 +24,7 @@ class CommandResult:
     returncode: int
     stdout: str
     stderr: str
+    timed_out: bool = False
 
     @property
     def ok(self) -> bool:
@@ -87,8 +88,11 @@ class SubprocessRunner:
             stdout, stderr = proc.communicate(input=input, timeout=timeout)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
-            stdout, _ = proc.communicate()
-            return CommandResult(argv, TIMEOUT_RETURNCODE, _text(stdout), f"timed out after {timeout}s")
+            stdout, stderr = proc.communicate()
+            note = f"timed out after {timeout}s"
+            stderr = _text(stderr)
+            return CommandResult(argv, TIMEOUT_RETURNCODE, _text(stdout), f"{stderr}\n{note}" if stderr.strip() else note,
+                                 timed_out=True)
         return CommandResult(argv, proc.returncode, stdout, stderr)
 
 

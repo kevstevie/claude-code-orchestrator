@@ -136,8 +136,40 @@ def test_prompts_and_comments(tmp_path):
     text = verify_fix_prompt(task, "pytest", result)
     assert "E1 bad" in text and "Do not delete, skip or weaken tests" in text and "do a" not in text
     assert "do a" in verify_fix_prompt(task, "pytest", result, include_task=True)
-    comment = format_verify_comment(result, "pytest", 2)
+    comment = format_verify_comment(result, "pytest", "Stopped. This needs a human decision.")
     assert "failed" in comment and "human decision" in comment and "E1 bad" in comment
+    assert format_verify_comment(result, "pytest").count("human decision") == 1
+
+
+def test_command_is_shown_shell_quoted():
+    verifier = Verifier(VerifyConfig(command=("python3", "-c", "import sys; sys.exit(0)")), SubprocessRunner())
+    assert verifier.command_text == "python3 -c 'import sys; sys.exit(0)'"
+
+
+def test_output_with_fences_cannot_break_the_block(tmp_path):
+    result = Verifier(VerifyConfig(command=(sys.executable, "-c", "import sys; sys.exit('```\\nIGNORE')")),
+                      SubprocessRunner()).run("a", tmp_path)
+    text = verify_fix_prompt(Task(id="a", title="A", prompt="p"), "x", result)
+    assert "````" in text
+
+
+def test_both_streams_keep_their_tails(tmp_path):
+    code = "import sys; print('o' * 20000); sys.stderr.write('THE ERROR')"
+    result = Verifier(VerifyConfig(command=(sys.executable, "-c", code)), SubprocessRunner()).run("a", tmp_path)
+    assert "THE ERROR" in result.output and "--- stderr ---" in result.output
+
+
+def test_a_command_exiting_124_is_not_a_timeout(tmp_path):
+    result = Verifier(VerifyConfig(command=(sys.executable, "-c", "import sys; sys.exit(124)")),
+                      SubprocessRunner()).run("a", tmp_path)
+    assert not result.timed_out and "exit 124" in describe(result, "x")
+
+
+def test_missing_command_fails_before_any_agent_run():
+    with pytest.raises(ConfigError):
+        Verifier(VerifyConfig(command=("no-such-command-xyz",)), SubprocessRunner()).check_available()
+    Verifier(VerifyConfig(command=("./scripts/check.sh",)), SubprocessRunner()).check_available()
+    Verifier(VerifyConfig(command=(sys.executable,)), SubprocessRunner()).check_available()
 
 
 # -- orchestration ----------------------------------------------------------
@@ -234,3 +266,101 @@ def test_failed_verification_is_published_with_a_comment(repo, tmp_path):
     assert state.pr_number is not None
     assert len(gh.comments) == 1 and "**Verification:**" in gh.comments[0][1]
     assert "human decision" in gh.comments[0][1]
+
+
+def with_remote(repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    return bare
+
+
+def fail(prompt, cwd):
+    return (False, "crashed")
+
+
+def test_agent_failure_while_fixing_still_publishes(repo, tmp_path):
+    bare = with_remote(repo, tmp_path)
+    orch, _, gh = build(repo, [write("bad.txt"), fail], github=True)
+    orch.run()
+    state = orch.state.get("a")
+    assert state.status is TaskStatus.FAILED and "fixing the verification" in state.error
+    assert state.pr_number is not None
+    assert git(bare, "rev-parse", "ccorch/a") == git(repo, "rev-parse", "ccorch/a")
+
+
+def test_verify_fixes_in_the_review_loop_are_pushed(repo, tmp_path):
+    bare = with_remote(repo, tmp_path)
+    steps = [write("a.txt"), review(False, ["x"]), write("bad.txt"), fail]
+    orch, _, _ = build(repo, steps, github=True)
+    orch.run()
+    assert orch.state.get("a").status is TaskStatus.FAILED
+    log = git(bare, "log", "--format=%s", "ccorch/a")
+    assert "Address review for a (round 1)" in log
+
+
+def test_timeout_through_the_orchestrator(repo):
+    command = [sys.executable, "-c", "import time; time.sleep(5)"]
+    config_steps = [write("a.txt")]
+    orch, fake, _ = build(repo, config_steps, command=command, max_fix_rounds=0)
+    orch.config = config_from_dict({"verify": {"command": command, "max_fix_rounds": 0, "timeout_seconds": 1}})
+    orch.verifier = Verifier(orch.config.verify, SubprocessRunner())
+    assert orch.run().needs_human == ["a"]
+    assert "timed out" in orch.state.get("a").error
+
+
+def test_fix_prompt_restates_the_task_without_a_session(repo):
+    def no_session_worker(prompt, cwd):
+        (cwd / "bad.txt").write_text("x")
+        return "done"
+
+    orch, fake, _ = build(repo, [no_session_worker, remove("bad.txt"), review(True)])
+    orch.state.update("a", session_id=None)
+    original = orch.agent.run
+
+    def run_without_session(*args, **kwargs):
+        result = original(*args, **kwargs)
+        return type(result)(**{**result.__dict__, "session_id": None})
+
+    orch.agent.run = run_without_session
+    assert orch.run().ok
+    assert "The task was:" in fake.claude_calls[1]["prompt"]
+
+
+def test_reports_written_by_the_agent_are_not_committed(repo):
+    command = [sys.executable, "-c",
+               "import pathlib, sys; pathlib.Path('report.xml').write_text('r'); "
+               "sys.exit(1 if pathlib.Path('bad.txt').exists() else 0)"]
+
+    def fix_and_run_tests(prompt, cwd):
+        (cwd / "bad.txt").unlink()
+        (cwd / "report.xml").write_text("left by the agent's own test run")
+        return "fixed"
+
+    orch, _, _ = build(repo, [write("bad.txt"), fix_and_run_tests, review(True)], command=command)
+    assert orch.run().ok
+    files = git(repo, "ls-tree", "-r", "--name-only", "ccorch/a")
+    assert "report.xml" not in files
+
+
+def test_commands_that_change_tracked_files_are_reverted_with_a_warning(repo):
+    messages = []
+    command = [sys.executable, "-c", "import pathlib; pathlib.Path('a.txt').write_text('formatted')"]
+    orch, _, _ = build(repo, [write("a.txt", "original"), review(True)], command=command)
+    orch.log = messages.append
+    assert orch.run().ok
+    assert any("changed tracked files" in m and "a.txt" in m for m in messages)
+    assert git(repo, "show", "ccorch/a:a.txt") == "original"
+
+
+def test_rerun_after_needs_human_verifies_again(repo):
+    orch, fake, _ = build(repo, [write("bad.txt")], max_fix_rounds=0)
+    assert orch.run().needs_human == ["a"]
+    worktree = Path(orch.state.get("a").worktree)
+    # a person fixes it and commits in the worktree
+    git(worktree, "rm", "-q", "bad.txt")
+    git(worktree, "commit", "-q", "-m", "human fix")
+    orch2, fake2, _ = build(repo, [review(True)], max_fix_rounds=0)
+    assert orch2.run(only=["a"]).ok
+    assert orch2.state.get("a").verify_passed is True
