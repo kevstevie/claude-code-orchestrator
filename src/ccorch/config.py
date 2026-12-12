@@ -57,6 +57,7 @@ class GitHubConfig:
     repo: str | None = None
     labels: tuple[str, ...] = ("ccorch",)
     draft: bool = True
+    ready_when_approved: bool = False
 
 
 @dataclass(frozen=True)
@@ -177,6 +178,7 @@ enabled = false           # true: create an issue and a PR per task via the gh C
 # repo = "owner/name"     # default: the repo gh infers from the current directory
 labels = ["ccorch"]
 draft = true
+ready_when_approved = false   # true: mark the draft PR ready once the review approves (merging stays manual)
 
 [review]
 enabled = true            # a second, read-only Claude Code run reviews each diff

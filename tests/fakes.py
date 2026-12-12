@@ -122,6 +122,9 @@ class FakeGh:
                 "draft": "--draft" in args,
             }
             return CommandResult(args, 0, f"https://github.com/o/r/pull/{number}\n", "")
+        if (kind, action) == ("pr", "ready"):
+            self.prs[int(args[3])]["draft"] = False
+            return CommandResult(args, 0, "", "")
         if (kind, action) == ("pr", "comment"):
             self.comments.append((int(args[3]), input))
             return CommandResult(args, 0, "", "")

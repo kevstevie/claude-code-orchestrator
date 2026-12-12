@@ -119,6 +119,7 @@ enabled = false           # true면 작업마다 이슈와 PR 생성
 # repo = "owner/name"     # 기본값: gh가 현재 폴더에서 추론
 labels = ["ccorch"]
 draft = true
+ready_when_approved = false   # true면 리뷰 승인 후 draft PR을 준비 완료로 표시 (병합은 사람이)
 
 [review]
 enabled = true
@@ -150,7 +151,6 @@ allowed_tools = ["Read", "Glob", "Grep"]
 
 - 선행 작업이 있는 작업의 PR은 선행 작업이 병합되기 전까지 선행 작업의 변경까지 함께 보여 줍니다.
 - 로컬 작업 브랜치를 지우면 원격 브랜치에서 다시 만들지 않고 새로 시작합니다.
-- 리뷰에서 승인된 PR도 draft로 남습니다. 준비 완료 표시와 병합은 사람이 합니다.
 - 플래너는 저장소 루트에서 실행됩니다. 도구 차단에 의존하며, 혹시 파일이 바뀌어도 하네스가 되돌리지는 않습니다.
 - 실제 `claude` CLI로 끝까지 돌리는 테스트는 CI에 없습니다. 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다.
 

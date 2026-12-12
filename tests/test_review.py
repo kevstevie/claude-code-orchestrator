@@ -104,8 +104,11 @@ def scripted_claude(review_results):
     return behaviour
 
 
-def build(repo, behaviour, max_fix_rounds=2, github=False):
-    config = config_from_dict({"review": {"max_fix_rounds": max_fix_rounds}, "github": {"enabled": github}})
+def build(repo, behaviour, max_fix_rounds=2, github=False, ready=False):
+    config = config_from_dict({
+        "review": {"max_fix_rounds": max_fix_rounds},
+        "github": {"enabled": github, "ready_when_approved": ready},
+    })
     plan = Plan.from_dict({"goal": "g", "tasks": [{"id": "a", "title": "A", "prompt": "do a"}]})
     fake = FakeClaude(SubprocessRunner(), behaviour)
     runner = FakeGh(fake)
@@ -217,3 +220,32 @@ def test_failed_pr_comment_does_not_fail_the_task(repo, tmp_path):
     gh.fail_next[("pr", "comment")] = "HTTP 502"
     assert orch.run().ok
     assert orch.state.get("a").review_approved is True
+
+
+def with_remote(repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_approved_draft_pr_is_marked_ready_only_when_configured(repo, tmp_path, ready):
+    with_remote(repo, tmp_path)
+    orch, fake, gh = build(repo, scripted_claude([(True,)]), github=True, ready=ready)
+    assert orch.run().ok
+    assert gh.prs[orch.state.get("a").pr_number]["draft"] is (not ready)
+
+
+def test_unapproved_pr_stays_draft(repo, tmp_path):
+    with_remote(repo, tmp_path)
+    orch, fake, gh = build(repo, scripted_claude([(False, ["x"])]), max_fix_rounds=0, github=True, ready=True)
+    assert orch.run().needs_human == ["a"]
+    assert gh.prs[orch.state.get("a").pr_number]["draft"] is True
+
+
+def test_failure_to_mark_ready_does_not_fail_the_task(repo, tmp_path):
+    with_remote(repo, tmp_path)
+    orch, fake, gh = build(repo, scripted_claude([(True,)]), github=True, ready=True)
+    gh.fail_next[("pr", "ready")] = "HTTP 502"
+    assert orch.run().ok
