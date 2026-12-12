@@ -166,11 +166,18 @@ class Orchestrator:
     def _execute(self, task: Task) -> None:
         previous = self.state.get(task.id)
         merge = [self.worktrees.branch_for(dep) for dep in task.depends_on]
-        path = self.worktrees.create(task.id, merge_branches=merge)
+        path = self.worktrees.create(
+            task.id,
+            merge_branches=merge,
+            # only bring back work this state knows about, so a new plan reusing an id starts fresh
+            restore_from_remote=self.github is not None and previous.commit is not None,
+            start_commit=previous.start_commit,
+        )
         self.state.update(
             task.id,
             branch=self.worktrees.branch_for(task.id),
             worktree=str(path),
+            start_commit=self.worktrees.start_commit(task.id),
             attempts=previous.attempts + 1,
         )
         if self.github and previous.issue_number is None:
