@@ -121,6 +121,7 @@ enabled = false           # true면 작업마다 이슈와 PR 생성
 # repo = "owner/name"     # 기본값: gh가 현재 폴더에서 추론
 labels = ["ccorch"]
 draft = true
+ready_when_approved = false   # true면 리뷰 승인 후 draft PR을 준비 완료로 표시 (review.enabled 필요, 병합은 사람이)
 
 [review]
 enabled = true
@@ -152,7 +153,7 @@ allowed_tools = ["Read", "Glob", "Grep"]
 
 - 쌓인 PR은 선행 PR이 병합된 뒤 기본 브랜치로 옮겨지고 나서 병합해야 "Closes #이슈"가 동작합니다. 선행 PR을 squash 병합하면 쌓인 PR에 선행 커밋이 다시 보이거나 충돌할 수 있어, 기본 브랜치를 한 번 병합해 줘야 할 수 있습니다.
 - 선행 작업이 둘 이상인 작업의 PR은 기본 브랜치를 대상으로 열리므로, 선행 PR이 병합되기 전까지 그 변경도 diff에 함께 보입니다.
-- 리뷰에서 승인된 PR도 draft로 남습니다. 준비 완료 표시와 병합은 사람이 합니다.
+- 기본값에서는 리뷰에서 승인된 PR도 draft로 남습니다. `github.ready_when_approved = true`면 준비 완료로 표시하되, 선행 PR이 아직 열려 있으면 건너뜁니다. 병합은 항상 사람이 합니다.
 - 플래너는 저장소 루트에서 실행됩니다. 도구 차단에 의존하며, 혹시 파일이 바뀌어도 하네스가 되돌리지는 않습니다.
 - 실제 `claude` CLI로 끝까지 돌리는 테스트는 CI에 없습니다. 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다.
 

@@ -98,6 +98,10 @@ class GitHubClient:
     def comment_pr(self, number: int, body: str) -> None:
         self._gh(["pr", "comment", str(number), "--body-file", "-"], body=body)
 
+    def mark_ready(self, number: int) -> None:
+        """Take a PR out of draft. Merging stays with a human."""
+        self._gh(["pr", "ready", str(number)])
+
 
 def _ref(stdout: str) -> Ref:
     lines = [line.strip() for line in stdout.strip().splitlines() if line.strip()]

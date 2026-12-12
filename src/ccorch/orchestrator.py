@@ -65,6 +65,8 @@ class Orchestrator:
     def _run(self, selected: set[str], explicit: bool) -> RunSummary:
         self.state.sync(self.plan.ids)
         self.worktrees.ensure_ignored(extra_dirs=[self.config.state_dir])
+        if self.github and self.config.github.ready_when_approved and not self.reviewer:
+            self.log("warning: github.ready_when_approved does nothing while the review is disabled")
         if self.github:
             self.github.ensure_labels()
         self._reset_interrupted(selected, explicit)
@@ -197,9 +199,11 @@ class Orchestrator:
             summary = self._run_agent(task, path, previous)
         if self.github:
             self._publish(task, path, summary)
-        if self.reviewer and not self._review_loop(task, path):
-            self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
-            return
+        if self.reviewer:
+            if not self._review_loop(task, path):
+                self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
+                return
+            self._mark_ready(task)
         self.state.update(task.id, status=TaskStatus.SUCCEEDED, error=None)
 
     def _run_agent(self, task: Task, path: Path, previous: TaskState) -> str:
@@ -274,6 +278,26 @@ class Orchestrator:
             self.state.update(task.id, commit=self.worktrees.head(path))
             if self.github:
                 self.worktrees.push(path, task.id)
+
+    def _mark_ready(self, task: Task) -> None:
+        """Mark an approved draft PR ready for review, when configured. Best effort."""
+        gh = self.config.github
+        pr_number = self.state.get(task.id).pr_number
+        if not (self.github and gh.draft and gh.ready_when_approved and pr_number is not None):
+            return
+        try:
+            open_dependencies = [
+                d for d in task.depends_on
+                if self.github.find_open_pr(self.worktrees.branch_for(d)) is not None
+            ]
+            if open_dependencies:
+                # ready-for-review before the dependencies merge invites merging out of order
+                self.log(f"[{task.id}] PR #{pr_number} left as draft until {', '.join(open_dependencies)} merge")
+                return
+            self.github.mark_ready(pr_number)
+            self.log(f"[{task.id}] PR #{pr_number} marked ready for review")
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[{task.id}] could not mark PR #{pr_number} ready: {exc}")
 
     def _comment(self, task: Task, body: str) -> None:
         """Post on the task's PR. Best effort: a failed comment must not throw away a paid review."""
