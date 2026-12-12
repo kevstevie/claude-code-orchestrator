@@ -1,0 +1,162 @@
+"""Configuration loaded from orchestrator.toml."""
+
+from __future__ import annotations
+
+import tomllib
+from dataclasses import dataclass, field, fields, is_dataclass
+from pathlib import Path
+from typing import Any, get_type_hints
+
+DEFAULT_CONFIG_NAME = "orchestrator.toml"
+
+
+class ConfigError(ValueError):
+    pass
+
+
+@dataclass(frozen=True)
+class AgentConfig:
+    """How to invoke Claude Code headlessly (`claude -p`)."""
+
+    command: list[str] = field(default_factory=lambda: ["claude"])
+    model: str | None = None
+    permission_mode: str = "acceptEdits"
+    allowed_tools: list[str] = field(
+        default_factory=lambda: ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+    )
+    max_budget_usd: float | None = None
+    timeout_seconds: int = 1800
+    extra_args: list[str] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
+class GitConfig:
+    base_branch: str = "main"
+    branch_prefix: str = "ccorch/"
+    worktree_dir: str = ".ccorch/worktrees"
+    remote: str = "origin"
+
+
+@dataclass(frozen=True)
+class GitHubConfig:
+    enabled: bool = False
+    repo: str | None = None
+    labels: list[str] = field(default_factory=lambda: ["ccorch"])
+    draft: bool = True
+
+
+@dataclass(frozen=True)
+class ReviewConfig:
+    enabled: bool = True
+    max_fix_rounds: int = 2
+    allowed_tools: list[str] = field(default_factory=lambda: ["Read", "Glob", "Grep"])
+
+
+@dataclass(frozen=True)
+class Config:
+    max_parallel: int = 2
+    state_dir: str = ".ccorch"
+    agent: AgentConfig = field(default_factory=AgentConfig)
+    git: GitConfig = field(default_factory=GitConfig)
+    github: GitHubConfig = field(default_factory=GitHubConfig)
+    review: ReviewConfig = field(default_factory=ReviewConfig)
+
+    def __post_init__(self) -> None:
+        if self.max_parallel < 1:
+            raise ConfigError("max_parallel must be >= 1")
+        if self.review.max_fix_rounds < 0:
+            raise ConfigError("review.max_fix_rounds must be >= 0")
+        if not self.agent.command:
+            raise ConfigError("agent.command must not be empty")
+
+
+def load_config(path: Path | str | None = None) -> Config:
+    """Load config from a TOML file. A missing default file yields the defaults."""
+    if path is None:
+        path = Path(DEFAULT_CONFIG_NAME)
+        if not path.exists():
+            return Config()
+    path = Path(path)
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ConfigError(f"config file not found: {path}") from exc
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"invalid TOML in {path}: {exc}") from exc
+    return config_from_dict(data)
+
+
+def config_from_dict(data: dict[str, Any]) -> Config:
+    return _build(Config, data, "")
+
+
+def _build(cls: type, data: Any, prefix: str) -> Any:
+    if not isinstance(data, dict):
+        raise ConfigError(f"[{prefix.rstrip('.') or 'root'}] must be a table")
+    hints = get_type_hints(cls)
+    known = {f.name for f in fields(cls)}
+    unknown = sorted(set(data) - known)
+    if unknown:
+        raise ConfigError(f"unknown config key(s): {', '.join(prefix + k for k in unknown)}")
+    kwargs: dict[str, Any] = {}
+    for name, value in data.items():
+        hint = hints[name]
+        if is_dataclass(hint):
+            kwargs[name] = _build(hint, value, f"{prefix}{name}.")
+        else:
+            kwargs[name] = _check_type(value, hint, prefix + name)
+    return cls(**kwargs)
+
+
+def _check_type(value: Any, hint: Any, key: str) -> Any:
+    text = str(hint)
+    if hint is bool:
+        ok = isinstance(value, bool)
+    elif hint is int:
+        ok = isinstance(value, int) and not isinstance(value, bool)
+    elif hint is str:
+        ok = isinstance(value, str)
+    elif text.startswith("list[str]"):
+        ok = isinstance(value, list) and all(isinstance(v, str) for v in value)
+    elif text == "str | None":
+        ok = isinstance(value, str)
+    elif text == "float | None":
+        ok = isinstance(value, (int, float)) and not isinstance(value, bool)
+        value = float(value) if ok else value
+    else:  # pragma: no cover - guards against new field types without a check
+        raise ConfigError(f"unsupported config type for {key}: {hint}")
+    if not ok:
+        raise ConfigError(f"invalid value for {key}: {value!r} (expected {text})")
+    return value
+
+
+EXAMPLE_CONFIG = """\
+# claude-code-orchestrator configuration
+max_parallel = 2          # how many Claude Code agents run at once
+state_dir = ".ccorch"     # run state and worktrees live here (git-ignored)
+
+[agent]
+command = ["claude"]      # headless Claude Code CLI
+# model = "sonnet"     # any model alias the claude CLI accepts
+permission_mode = "acceptEdits"
+allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+# max_budget_usd = 5.0    # per agent run
+timeout_seconds = 1800
+
+[git]
+base_branch = "main"
+branch_prefix = "ccorch/"
+worktree_dir = ".ccorch/worktrees"
+remote = "origin"
+
+[github]
+enabled = false           # true: create an issue and a PR per task via the gh CLI
+# repo = "owner/name"     # default: the repo gh infers from the current directory
+labels = ["ccorch"]
+draft = true
+
+[review]
+enabled = true            # a second, read-only Claude Code run reviews each diff
+max_fix_rounds = 2        # times the worker may address review comments
+allowed_tools = ["Read", "Glob", "Grep"]
+"""
