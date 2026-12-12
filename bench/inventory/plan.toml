@@ -3,7 +3,7 @@ goal = "An in-memory stock inventory for a small shop, in inventory.py."
 [[tasks]]
 id = "add-stock"
 title = "Add stock and read quantities"
-prompt = "Give the Inventory class in inventory.py the methods add(name, quantity, unit_price), quantity(name) and names()."
+prompt = "Give the Inventory class in inventory.py the methods add(name, quantity, unit_price), quantity(name) and names(). Add your tests to test_visible.py."
 acceptance = [
   "quantity must be an int of at least 1 and unit_price a number of at least 0 (bool is neither); otherwise ValueError and nothing changes",
   "Adding a name that already exists adds to its quantity and replaces its unit price",

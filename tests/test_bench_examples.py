@@ -17,3 +17,18 @@ def test_example_cases_load():
         assert "test_hidden" not in baseline_prompt(case)
     inventory = next(c for c in cases if c.id == "inventory")
     assert [t.id for t in inventory.plan.topological_order()] == ["add-stock", "remove-stock", "report"]
+
+
+def test_visible_checks_pass_for_each_parallel_task_alone(tmp_path):
+    """The harness runs the visible check in each task's worktree, where only that task's part
+    is done; a check that needs the other tasks' work would push workers out of their scope."""
+    import shutil
+    import subprocess
+
+    case = next(c for c in load_bench(BENCH) if c.id == "textutils")
+    for module in ("slugify", "wrap", "roman"):
+        work = tmp_path / module
+        shutil.copytree(case.path / "repo", work)
+        shutil.copy(case.path / "solution" / f"{module}.py", work)
+        done = subprocess.run(list(case.visible_check), cwd=work, capture_output=True, text=True, timeout=60)
+        assert done.returncode == 0, (module, done.stderr)
