@@ -9,6 +9,7 @@ from typing import Sequence
 
 from . import __version__
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, ConfigError, load_config
+from .tasks import PlanError, load_plan
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -28,6 +29,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     check = sub.add_parser("check-config", help="validate the config file and print it")
     check.set_defaults(func=cmd_check_config)
+
+    show = sub.add_parser("show", help="validate a plan and print its execution order")
+    show.add_argument("plan", help="plan file (.toml or .json)")
+    show.set_defaults(func=cmd_show)
     return parser
 
 
@@ -48,6 +53,16 @@ def cmd_check_config(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_show(args: argparse.Namespace) -> int:
+    plan = load_plan(args.plan)
+    if plan.goal:
+        print(f"goal: {plan.goal}")
+    for index, task in enumerate(plan.topological_order(), start=1):
+        deps = f"  (after: {', '.join(task.depends_on)})" if task.depends_on else ""
+        print(f"{index:>2}. {task.id}: {task.title}{deps}")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
@@ -55,6 +70,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return args.func(args)
     except ConfigError as exc:
         print(f"config error: {exc}", file=sys.stderr)
+        return 2
+    except PlanError as exc:
+        print(f"plan error: {exc}", file=sys.stderr)
         return 2
 
 

@@ -31,3 +31,29 @@ def test_init_creates_parent_directories_and_check_config_succeeds(tmp_path, cap
     assert main(["-c", str(path), "init"]) == 0
     assert main(["-c", str(path), "check-config"]) == 0
     assert "max_parallel=2" in capsys.readouterr().out
+
+
+def test_show_prints_execution_order(tmp_path, capsys):
+    plan = tmp_path / "plan.toml"
+    plan.write_text(
+        'goal = "g"\n[[tasks]]\nid = "b"\ntitle = "B"\nprompt = "p"\ndepends_on = ["a"]\n'
+        '[[tasks]]\nid = "a"\ntitle = "A"\nprompt = "p"\n'
+    )
+    assert main(["show", str(plan)]) == 0
+    out = capsys.readouterr().out
+    assert out.index("a: A") < out.index("b: B")
+    assert "(after: a)" in out
+
+
+def test_show_reports_plan_errors(tmp_path, capsys):
+    plan = tmp_path / "plan.toml"
+    plan.write_text('goal = "g"\ntasks = []\n')
+    assert main(["show", str(plan)]) == 2
+    assert "plan error" in capsys.readouterr().err
+
+
+def test_example_plan_is_valid(capsys):
+    from pathlib import Path
+
+    example = Path(__file__).resolve().parents[1] / "examples" / "plan.toml"
+    assert main(["show", str(example)]) == 0

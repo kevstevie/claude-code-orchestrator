@@ -1,0 +1,19 @@
+goal = "Add a tiny greeting library with a CLI"
+
+[[tasks]]
+id = "greet-lib"
+title = "Add greet() function"
+prompt = "Create greet.py with a function greet(name: str) -> str that returns 'Hello, <name>!'. Add tests in test_greet.py."
+acceptance = ["greet('Ada') == 'Hello, Ada!'", "tests pass with pytest"]
+
+[[tasks]]
+id = "greet-cli"
+title = "Add a command-line wrapper"
+prompt = "Add cli.py that reads a name from argv and prints greet(name). Add a test."
+depends_on = ["greet-lib"]
+
+[[tasks]]
+id = "readme"
+title = "Document usage"
+prompt = "Write README.md explaining how to use greet() and cli.py."
+depends_on = ["greet-cli"]
