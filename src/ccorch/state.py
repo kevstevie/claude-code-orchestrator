@@ -7,7 +7,7 @@ import json
 import os
 import threading
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -108,23 +108,24 @@ class StateStore:
             self.save()
 
     def get(self, task_id: str) -> TaskState:
+        """A snapshot of the task's state; later updates do not change it."""
         with self._lock:
-            return self._tasks.setdefault(task_id, TaskState(id=task_id))
+            return replace(self._tasks.setdefault(task_id, TaskState(id=task_id)))
 
     def all(self) -> list[TaskState]:
         with self._lock:
-            return list(self._tasks.values())
+            return [replace(s) for s in self._tasks.values()]
 
     def update(self, task_id: str, **changes: Any) -> TaskState:
         with self._lock:
-            state = self.get(task_id)
+            state = self._tasks.setdefault(task_id, TaskState(id=task_id))
             for key, value in changes.items():
                 if not hasattr(state, key):
                     raise AttributeError(f"TaskState has no field {key!r}")
                 setattr(state, key, value)
             state.updated_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
             self.save()
-            return state
+            return replace(state)
 
     def save(self) -> None:
         with self._lock:

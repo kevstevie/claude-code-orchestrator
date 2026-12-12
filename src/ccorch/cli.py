@@ -13,6 +13,7 @@ from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, lo
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
 from .proc import CommandRunner, SubprocessRunner
+from .review import Reviewer
 from .state import StateError, StateStore, TaskStatus
 from .tasks import Plan, PlanError, load_plan
 from .worktree import WorktreeError, WorktreeManager
@@ -100,13 +101,15 @@ def build_orchestrator(
 ) -> Orchestrator:
     runner = runner or SubprocessRunner()
     root = root or repo_root(runner)
+    agent = ClaudeAgent(config.agent, runner)
     return Orchestrator(
         config=config,
         plan=plan,
         state=StateStore(state_path(root, config)),
-        agent=ClaudeAgent(config.agent, runner),
+        agent=agent,
         worktrees=WorktreeManager(root, config.git, runner),
         github=GitHubClient(config.github, runner, cwd=root) if config.github.enabled else None,
+        reviewer=Reviewer(config.review, agent) if config.review.enabled else None,
     )
 
 

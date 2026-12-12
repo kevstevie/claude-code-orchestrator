@@ -7,9 +7,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Sequence
 
-from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, task_prompt
+from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, fix_prompt, task_prompt
 from .config import Config
 from .github import GitHubClient, issue_body, pr_body
+from .review import Reviewer, ReviewVerdict, format_review_comment
 from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
 from .worktree import WorktreeManager
@@ -43,6 +44,7 @@ class Orchestrator:
         agent: ClaudeAgent,
         worktrees: WorktreeManager,
         github: GitHubClient | None = None,
+        reviewer: Reviewer | None = None,
         log: Logger = print,
     ):
         self.config = config
@@ -51,6 +53,7 @@ class Orchestrator:
         self.agent = agent
         self.worktrees = worktrees
         self.github = github
+        self.reviewer = reviewer
         self.log = log
 
     # -- public API ---------------------------------------------------------
@@ -187,6 +190,9 @@ class Orchestrator:
             summary = self._run_agent(task, path, previous)
         if self.github:
             self._publish(task, path, summary)
+        if self.reviewer and not self._review_loop(task, path):
+            self.state.update(task.id, status=TaskStatus.NEEDS_HUMAN)
+            return
         self.state.update(task.id, status=TaskStatus.SUCCEEDED, error=None)
 
     def _run_agent(self, task: Task, path: Path, previous: TaskState) -> str:
@@ -216,6 +222,61 @@ class Orchestrator:
         # the agent may also have committed by itself, so record HEAD rather than our own commit
         self.state.update(task.id, commit=self.worktrees.head(path))
         return result.text
+
+    def _review_loop(self, task: Task, path: Path) -> bool:
+        """Review, let the worker fix, re-review. Returns True once a review approves."""
+        max_rounds = self.config.review.max_fix_rounds
+        round_number = 0
+        while True:
+            round_number += 1
+            verdict = self.reviewer.review(task, self.worktrees.diff(path), path, self.plan.goal)
+            self._add_cost(task.id, verdict.cost_usd)
+            if self.worktrees.discard_uncommitted(path):
+                # the reviewer is read-only; anything it changed is thrown away and not trusted
+                verdict = ReviewVerdict(False, "The reviewer modified files, which it must not do.",
+                                        cost_usd=verdict.cost_usd, error=True)
+            self.state.update(task.id, review_rounds=round_number, review_approved=verdict.approved)
+            outcome = "approved" if verdict.approved else ("error" if verdict.error else "changes requested")
+            self.log(f"[{task.id}] review {round_number}: {outcome}")
+            self._comment(task, format_review_comment(verdict, round_number, max_rounds))
+            if verdict.approved:
+                return True
+            if verdict.error:
+                self.state.update(task.id, error=f"review failed: {verdict.summary}")
+                return False
+            if round_number > max_rounds:
+                self.state.update(task.id, error=f"review not approved: {verdict.summary}")
+                return False
+            session = self.state.get(task.id).session_id
+            fix = self.agent.run(
+                fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
+                cwd=path,
+                resume=session,
+                append_system_prompt=WORKER_SYSTEM_PROMPT,
+            )
+            self._add_cost(task.id, fix.cost_usd)
+            if fix.session_id:
+                self.state.update(task.id, session_id=fix.session_id)
+            if not fix.ok:
+                raise TaskFailed(f"agent failed while addressing review: {fix.error}")
+            before = self.worktrees.head(path)
+            self.worktrees.commit_all(path, f"Address review for {task.id} (round {round_number})")
+            if self.worktrees.head(path) == before:
+                self.state.update(task.id, error="the agent changed nothing in response to the review")
+                return False
+            self.state.update(task.id, commit=self.worktrees.head(path))
+            if self.github:
+                self.worktrees.push(path, task.id)
+
+    def _comment(self, task: Task, body: str) -> None:
+        """Post on the task's PR. Best effort: a failed comment must not throw away a paid review."""
+        pr_number = self.state.get(task.id).pr_number
+        if not (self.github and pr_number is not None):
+            return
+        try:
+            self.github.comment_pr(pr_number, body)
+        except Exception as exc:  # noqa: BLE001
+            self.log(f"[{task.id}] could not comment on PR #{pr_number}: {exc}")
 
     def _publish(self, task: Task, path: Path, summary: str) -> None:
         """Push the task branch and open its PR (once); later pushes update the same PR."""

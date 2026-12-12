@@ -42,6 +42,8 @@ class ClaudeAgent:
         allowed_tools: Sequence[str] | None = None,
         permission_mode: str | None = None,
         append_system_prompt: str | None = None,
+        disallowed_tools: Sequence[str] = (),
+        include_extra_args: bool = True,
     ) -> list[str]:
         cfg = self.config
         args = [*cfg.command, "-p", "--output-format", "json"]
@@ -49,6 +51,8 @@ class ClaudeAgent:
         tools = cfg.allowed_tools if allowed_tools is None else allowed_tools
         if tools:
             args += ["--allowedTools", ",".join(tools)]
+        if disallowed_tools:
+            args += ["--disallowedTools", ",".join(disallowed_tools)]
         if cfg.model:
             args += ["--model", cfg.model]
         if cfg.max_budget_usd is not None:
@@ -57,7 +61,8 @@ class ClaudeAgent:
             args += ["--append-system-prompt", append_system_prompt]
         if resume:
             args += ["--resume", resume]
-        args += list(cfg.extra_args)
+        if include_extra_args:
+            args += list(cfg.extra_args)
         return args
 
     def run(self, prompt: str, cwd: Path, **options: Any) -> AgentResult:
@@ -140,10 +145,14 @@ def task_prompt(task: Task, goal: str = "") -> str:
     return "\n".join(lines)
 
 
-def fix_prompt(task: Task, review_comments: Sequence[str], summary: str = "") -> str:
+def fix_prompt(
+    task: Task, review_comments: Sequence[str], summary: str = "", include_task: bool = False
+) -> str:
     lines = [
         f"A reviewer looked at your changes for task {task.id} ({task.title}) and requested changes.",
     ]
+    if include_task:  # no session to resume, so restate what the task was
+        lines += ["", "The task was:", task.prompt]
     if summary:
         lines += ["", f"Review summary: {summary}"]
     if review_comments:
