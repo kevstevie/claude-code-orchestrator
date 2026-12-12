@@ -82,7 +82,7 @@ ccorch run plan.json --dry-run      # 무엇을 실행할지만 확인
 ccorch run plan.json                # 실행
 ccorch status                       # 작업별 상태와 비용
 ccorch eval check bench/            # 평가용 벤치마크 케이스가 공정한지 확인 (claude 없이)
-ccorch eval run bench/ --trials 3   # 기준선과 하네스 조건을 돌려 결과를 JSONL로 (실제 claude, 비용 발생)
+ccorch eval run bench/ --trial-budget-usd 3   # 기준선과 하네스 조건을 돌려 결과를 JSONL로 (실제 claude, 비용 발생)
 ```
 
 계획은 직접 써도 됩니다. [`examples/plan.toml`](examples/plan.toml)을 참고하세요.

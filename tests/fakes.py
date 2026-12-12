@@ -63,7 +63,7 @@ class FakeClaude:
         for line in prompt.splitlines():
             if line.startswith("Task ID: "):
                 task_id = line.removeprefix("Task ID: ").strip()
-        self.claude_calls.append({"args": args, "cwd": cwd, "prompt": prompt, "task_id": task_id})
+        self.claude_calls.append({"args": args, "cwd": cwd, "prompt": prompt, "task_id": task_id, "timeout": timeout})
         out = self.behaviour(task_id, prompt, cwd, args)
         ok, text = out if isinstance(out, tuple) else (True, out)
         extra = {"usage": self.usage} if self.usage is not None else {}

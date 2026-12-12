@@ -1,6 +1,7 @@
 import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
@@ -41,13 +42,24 @@ def claude_on_path(monkeypatch):
     monkeypatch.setattr(shutil, "which", lambda name, *a, **k: "/bin/claude" if name == "claude" else real(name, *a, **k))
 
 
-def solver(code=GOOD, seen=None):
+def hidden_files_on_disk(*roots):
+    """Every copy of the hidden test that an agent with a shell could find."""
+    found = list(Path(tempfile.gettempdir()).glob("ccorch-*/**/test_calc.py"))
+    for root in roots:
+        if Path(root).exists():
+            found += list(Path(root).rglob("test_calc.py"))
+    return found
+
+
+def solver(code=GOOD, seen=None, leaks=None, results=None):
     """A fake claude that approves reviews and otherwise writes calc.py."""
     def behaviour(task_id, prompt, cwd, args):
         if prompt.startswith("You are reviewing"):
             return '```json\n{"approved": true, "summary": "ok", "comments": []}\n```'
         if seen is not None:
             seen.append(sorted(p.name for p in Path(cwd).iterdir()))
+        if leaks is not None:
+            leaks.extend(hidden_files_on_disk(results or cwd))
         Path(cwd, "calc.py").write_text(code)
         return "done"
     return behaviour
@@ -55,7 +67,8 @@ def solver(code=GOOD, seen=None):
 
 def settings(tmp_path, behaviour, **config):
     fake = FakeClaude(SubprocessRunner(), behaviour, usage=USAGE)
-    s = EvalSettings(config=config_from_dict(config), workdir=tmp_path / "work", runner=fake, log=lambda m: None)
+    s = EvalSettings(config=config_from_dict(config), results_dir=tmp_path / "results", runner=fake,
+                     trial_budget_usd=5.0, log=lambda m: None)
     return s, fake
 
 
@@ -87,23 +100,33 @@ def test_prompts_carry_the_same_information(tmp_path):
 
 def test_every_condition_is_graded_on_the_hidden_tests(tmp_path):
     case = case_with_visible(tmp_path / "bench")
-    seen = []
-    s, fake = settings(tmp_path, solver(seen=seen))
+    seen, leaks = [], []
+    s, fake = settings(tmp_path, solver(seen=seen, leaks=leaks, results=tmp_path / "results"))
     conditions = [parse_condition(n) for n in ("baseline", "harness", "harness+verify+review", "harness+fresh")]
     out = tmp_path / "results.jsonl"
-    results = run_eval([case], conditions, 1, s, out)
-    assert [r.passed for r in results] == [True, True, True, True], [r.error for r in results]
-    assert len(seen) == 4 and all("test_calc.py" not in names for names in seen)  # hidden tests never seen
+    results = run_eval([case], conditions, 2, s, out)
+    assert [r.passed for r in results] == [True] * 8, [(r.error, r.infra_error) for r in results]
+    assert all(r.passed_all_work for r in results)
+    assert len(seen) == 8 and all("test_calc.py" not in names for names in seen)
+    # no later trial could find the hidden tests anywhere: not in archived trials, not in temp dirs
+    assert leaks == [] and hidden_files_on_disk(tmp_path / "results") == []
+    assert all(".." not in str(c["cwd"]) and "ccorch-trial-" in str(c["cwd"]) for c in fake.claude_calls)
     rows = [json.loads(line) for line in out.read_text().splitlines()]
-    assert [r["condition"] for r in rows] == ["baseline", "harness", "harness+verify+review", "harness+fresh"]
-    base, harness, full, _ = rows
+    assert [r["condition"] for r in rows[:4]] == ["baseline", "harness", "harness+verify+review", "harness+fresh"]
+    assert rows[4]["condition"] == "harness"  # the order rotates with each trial
+    base, harness, full, _ = rows[:4]
     assert base["claude_runs"] == 1 and harness["claude_runs"] == 1 and full["claude_runs"] == 2
     assert full["input_tokens"] == 20 and full["cache_read_tokens"] == 140 and full["cache_hit_ratio"] == 0.7
     assert base["tasks_total"] == 1 and harness["tasks_succeeded"] == 1
     assert base["cost_usd"] == 0.01 and full["cost_usd"] == 0.02
     assert harness["lines_added"] == 1 and harness["lines_removed"] == 1
-    assert base["check_exit"] == 0 and base["error"] is None and base["ccorch_version"]
-    assert (Path(harness["trial_dir"]) / "check.log").exists()
+    assert base["check_exit"] == 0 and base["error"] is None and base["infra_error"] is None
+    assert base["ccorch_version"] and base["run_id"] == "" and base["wall_seconds"] >= 0
+    archived = Path(harness["trial_dir"])
+    assert archived == tmp_path / "results" / "calc" / "harness" / "1"
+    assert (archived / "check.log").exists() and (archived / "repo" / ".git").exists()
+    assert list(Path(tempfile.gettempdir()).glob("ccorch-trial-*")) == [] or all(
+        p.name not in {Path(r["trial_dir"]).name for r in rows} for p in Path(tempfile.gettempdir()).glob("ccorch-trial-*"))
 
 
 def test_a_wrong_solution_fails(tmp_path):
@@ -112,6 +135,7 @@ def test_a_wrong_solution_fails(tmp_path):
     for name in ("baseline", "harness"):
         result = run_trial(case, parse_condition(name), 1, s)
         assert result.passed is False and result.check_exit == 1 and result.error is None
+        assert result.infra_error is None
 
 
 def test_a_merge_conflict_fails_the_trial(tmp_path):
@@ -161,7 +185,8 @@ def test_a_crash_is_recorded_and_the_eval_goes_on(tmp_path):
 
     s, _ = settings(tmp_path, behaviour)
     results = run_eval([case], [parse_condition("baseline")], 2, s, tmp_path / "r.jsonl")
-    assert [r.error for r in results] == ["RuntimeError: boom"] * 2
+    assert [r.infra_error for r in results] == ["RuntimeError: boom"] * 2
+    assert [r.claude_runs for r in results] == [0, 0] and all(r.trial_dir for r in results)
     assert len((tmp_path / "r.jsonl").read_text().splitlines()) == 2
 
 
@@ -173,7 +198,54 @@ def test_trial_budget_caps_each_condition(tmp_path):
     args = fake.claude_calls[0]["args"]
     assert args[args.index("--max-budget-usd") + 1] == "2.5"
     from ccorch.evaluate import _trial_config
-    assert _trial_config(case, parse_condition("harness"), s).max_total_cost_usd == 2.5
+    config = _trial_config(case, parse_condition("harness"), s)
+    assert config.max_total_cost_usd == 2.5 and config.agent.max_budget_usd == 2.5
+    s2, _ = settings(tmp_path, solver(), agent={"max_budget_usd": 1.0})
+    s2.trial_budget_usd = 2.5
+    assert _trial_config(case, parse_condition("harness"), s2).agent.max_budget_usd == 1.0
+
+
+def test_the_baseline_gets_every_tasks_time(tmp_path):
+    case = load_case(make_case(tmp_path / "bench", plan=TWO_TASKS))
+    s, fake = settings(tmp_path, solver(), agent={"timeout_seconds": 100})
+    run_trial(case, parse_condition("baseline"), 1, s)
+    assert fake.claude_calls[0]["timeout"] == 200
+
+
+def test_work_that_stops_for_a_human_is_graded_both_ways(tmp_path):
+    never = [sys.executable, "-c", "import sys; sys.exit(1)"]
+    extra = f"visible_check = {never!r}\n".replace("'", '"')
+    case = load_case(make_case(tmp_path / "bench", extra=extra))
+    s, _ = settings(tmp_path, solver(), verify={"max_fix_rounds": 1})
+    result = run_trial(case, parse_condition("harness+verify"), 1, s)
+    assert result.tasks_needs_human == 1 and result.tasks_succeeded == 0
+    assert result.passed is False and result.passed_all_work is True
+    assert "need a human" in result.error and result.infra_error is None
+    assert (Path(result.trial_dir) / "check-all-work.log").exists()
+
+
+def test_a_multi_task_plan_under_verify_and_review(tmp_path):
+    extra = f"visible_check = {VISIBLE!r}\n".replace("'", '"')
+    case = load_case(make_case(tmp_path / "bench", plan=TWO_TASKS, extra=extra))
+
+    def behaviour(task_id, prompt, cwd, args):
+        if prompt.startswith("You are reviewing"):
+            return '```json\n{"approved": true, "summary": "ok", "comments": []}\n```'
+        path = Path(cwd, "calc.py")
+        path.write_text(GOOD if task_id == "first" else path.read_text() + "\n# second\n")
+        return "done"
+
+    s, _ = settings(tmp_path, behaviour)
+    result = run_trial(case, parse_condition("harness+verify+review"), 1, s)
+    assert result.passed and result.passed_all_work and result.tasks_succeeded == 2
+    assert result.claude_runs == 4 and result.error is None
+
+
+def test_a_hidden_check_that_cannot_start_breaks_the_trial(tmp_path):
+    case = load_case(make_case(tmp_path / "bench", check=["/no/such/checker"]))
+    s, _ = settings(tmp_path, solver())
+    result = run_trial(case, parse_condition("baseline"), 1, s)
+    assert result.passed is False and result.infra_error
 
 
 def test_preflight_stops_before_any_run(tmp_path, monkeypatch):
@@ -190,15 +262,37 @@ def test_preflight_stops_before_any_run(tmp_path, monkeypatch):
 def test_an_existing_trial_directory_is_not_reused(tmp_path):
     case = load_case(make_case(tmp_path / "bench"))
     s, _ = settings(tmp_path, solver())
-    (s.workdir / "calc" / "baseline" / "1").mkdir(parents=True)
+    (s.results_dir / "calc" / "baseline" / "2").mkdir(parents=True)
+    s.log = lambda m: pytest.fail("no trial may start")
     with pytest.raises(BenchError, match="already exists"):
+        run_eval([case], [parse_condition("baseline")], 2, s, tmp_path / "r.jsonl")
+
+
+def test_an_unwritable_results_file_stops_before_any_run(tmp_path):
+    case = load_case(make_case(tmp_path / "bench"))
+    s, fake = settings(tmp_path, solver())
+    (tmp_path / "dir.jsonl").mkdir()
+    with pytest.raises(BenchError, match="cannot append"):
+        run_eval([case], [parse_condition("baseline")], 1, s, tmp_path / "dir.jsonl")
+    assert fake.claude_calls == []
+
+
+def test_preflight_rejects_a_missing_or_bad_budget_and_duplicates(tmp_path):
+    case = load_case(make_case(tmp_path / "bench"))
+    s, _ = settings(tmp_path, solver())
+    s.trial_budget_usd = float("nan")
+    with pytest.raises(ConfigError, match="trial budget"):
         run_eval([case], [parse_condition("baseline")], 1, s, tmp_path / "r.jsonl")
+    s.trial_budget_usd = 1.0
+    with pytest.raises(ConfigError, match="listed twice"):
+        run_eval([case], [parse_condition("baseline")] * 2, 1, s, tmp_path / "r.jsonl")
 
 
 def test_schedule_interleaves_conditions():
     cases = ["a", "b"]
     conds = ["x", "y"]
-    assert trial_schedule(cases, conds, 2)[:4] == [("a", "x", 1), ("a", "y", 1), ("a", "x", 2), ("a", "y", 2)]
+    assert trial_schedule(cases, conds, 2)[:4] == [("a", "x", 1), ("a", "y", 1), ("a", "y", 2), ("a", "x", 2)]
+    assert trial_schedule(cases, [], 2) == []
 
 
 def test_cli_eval_run_dry_run_and_errors(tmp_path, capsys):
@@ -210,3 +304,23 @@ def test_cli_eval_run_dry_run_and_errors(tmp_path, capsys):
     assert main(["eval", "run", bench, "--dry-run", "--cases", "nope"]) == 2
     assert main(["eval", "run", bench, "--dry-run", "--conditions", "magic"]) == 2
     assert main(["eval", "run", bench, "--dry-run", "--trial-budget-usd", "-1"]) == 2
+    assert main(["eval", "run", bench, "--dry-run", "--conditions", "baseline, baseline,harness"]) == 0
+    assert "2 condition(s)" in capsys.readouterr().out
+    assert main(["eval", "run", bench]) == 2
+    assert "--trial-budget-usd is required" in capsys.readouterr().err
+
+
+def test_cli_eval_run_records_results(tmp_path, capsys, monkeypatch):
+    make_case(tmp_path / "bench")
+    monkeypatch.chdir(tmp_path)
+
+    def fake_runner():
+        return FakeClaude(SubprocessRunner(), solver(), usage=USAGE)
+
+    monkeypatch.setattr("ccorch.cli.SubprocessRunner", fake_runner)
+    code = main(["eval", "run", "bench", "--conditions", "baseline", "--trials", "1",
+                 "--trial-budget-usd", "1", "--out", "out/r.jsonl"])
+    assert code == 0, capsys.readouterr()
+    row = json.loads((tmp_path / "out" / "r.jsonl").read_text())
+    assert row["passed"] and row["run_id"] and Path(row["trial_dir"]) == tmp_path / "out" / "r-trials" / "calc" / "baseline" / "1"
+    assert "summarize" not in capsys.readouterr().out

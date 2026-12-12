@@ -7,6 +7,8 @@ import math
 import shutil
 import sys
 import tempfile
+import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Sequence
 
@@ -105,11 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     erun.add_argument("--trials", type=positive_int, default=3, help="trials per case and condition (default: 3)")
     erun.add_argument("--cases", help="comma-separated case ids (default: every case)")
     erun.add_argument("--out", default="eval-results.jsonl", help="results file, appended to (default: %(default)s)")
-    erun.add_argument("--workdir", help="where trial repositories are kept (default: a new temp dir, "
-                                        "outside this repository so agents do not find the hidden tests)")
+    erun.add_argument("--results-dir", help="where finished trials are archived (default: the --out path "
+                                            "without its suffix, plus -trials); trials run in temp dirs")
     erun.add_argument("--trial-budget-usd", type=float,
-                      help="cap for one whole trial: max_total_cost_usd for harness conditions, "
-                           "--max-budget-usd for the baseline's single run")
+                      help="required: the dollar cap for one whole trial, the same for every condition "
+                           "(max_total_cost_usd for the harness, --max-budget-usd for the baseline's single run)")
     erun.add_argument("--dry-run", action="store_true", help="only list the trials")
     erun.set_defaults(func=cmd_eval_run)
     return parser
@@ -440,11 +442,13 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
             print(f"unknown case(s): {', '.join(unknown)}", file=sys.stderr)
             return 2
         cases = [c for c in cases if c.id in wanted]
-    conditions = [parse_condition(n) for n in dict.fromkeys(args.conditions.split(",")) if n.strip()]
+    names = [n.strip() for n in args.conditions.split(",") if n.strip()]
+    conditions = [parse_condition(n) for n in dict.fromkeys(names)]
     if not conditions:
         print("no conditions given", file=sys.stderr)
         return 2
-    if args.trial_budget_usd is not None and not (math.isfinite(args.trial_budget_usd) and args.trial_budget_usd > 0):
+    budget = args.trial_budget_usd
+    if budget is not None and not (math.isfinite(budget) and budget > 0):
         print("--trial-budget-usd must be a positive number", file=sys.stderr)
         return 2
     schedule = trial_schedule(cases, conditions, args.trials)
@@ -453,19 +457,27 @@ def cmd_eval_run(args: argparse.Namespace) -> int:
         for case, condition, n in schedule:
             print(f"  {case.id} / {condition.name} / trial {n}")
         return 0
-    workdir = Path(args.workdir) if args.workdir else Path(tempfile.mkdtemp(prefix="ccorch-eval-"))
-    workdir.mkdir(parents=True, exist_ok=True)
-    print(f"trial repositories: {workdir}")
-    settings = EvalSettings(config=config, workdir=workdir, runner=SubprocessRunner(),
-                            trial_budget_usd=args.trial_budget_usd)
+    if budget is None:
+        print("--trial-budget-usd is required, so every condition gets the same cap", file=sys.stderr)
+        return 2
+    out = Path(args.out)
+    results_dir = (Path(args.results_dir) if args.results_dir else out.with_name(out.stem + "-trials")).resolve()
+    run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ-") + uuid.uuid4().hex[:6]
+    settings = EvalSettings(config=config, results_dir=results_dir, runner=SubprocessRunner(),
+                            trial_budget_usd=budget, run_id=run_id)
+    print(f"run {run_id}; trials are archived in {results_dir}")
     try:
-        results = run_eval(cases, conditions, args.trials, settings, Path(args.out))
+        results = run_eval(cases, conditions, args.trials, settings, out)
     except BenchError as exc:
         print(f"bench error: {exc}", file=sys.stderr)
         return 2
     passed = sum(r.passed for r in results)
-    print(f"\n{passed} of {len(results)} trial(s) passed; results appended to {args.out}")
-    print(f"summarize with: ccorch eval report {args.out}")
+    broken = sum(1 for r in results if r.infra_error)
+    print(f"\n{passed} of {len(results)} trial(s) passed; results appended to {out}")
+    if broken:
+        print(f"{broken} trial(s) broke for reasons outside the agents (infra_error); "
+              "they say nothing about the conditions", file=sys.stderr)
+        return 1
     return 0
 
 
