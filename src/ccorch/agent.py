@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Sequence
 
 from .config import AgentConfig
-from .proc import CommandRunner
+from .proc import CommandResult, CommandRunner
 from .runlog import RunRecorder
 from .tasks import Task
 
@@ -72,39 +72,48 @@ class ClaudeAgent:
         """Run claude once. `label` is (task id, kind of run) for the run log."""
         args = self.build_args(**options)
         started = time.monotonic()
-        agent_result = self._run(args, prompt, cwd)
+        result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
+        agent_result = interpret(result)
         if self.recorder is not None and label is not None:
+            raw = {k: v for k, v in (agent_result.raw or {}).items() if k != "result"}
             self.recorder.record(label[0], label[1], {
                 "cwd": str(cwd),
                 "args": args,
                 "duration_seconds": round(time.monotonic() - started, 1),
                 "ok": agent_result.ok,
+                "exit_code": result.returncode,
                 "session_id": agent_result.session_id,
                 "cost_usd": agent_result.cost_usd,
                 "num_turns": agent_result.num_turns,
                 "error": agent_result.error,
                 "prompt": prompt,
                 "result": agent_result.text,
+                "raw": raw,
+                "stderr_tail": (result.stderr or "")[-STDERR_TAIL:],
             })
         return agent_result
 
-    def _run(self, args: list[str], prompt: str, cwd: Path) -> AgentResult:
-        result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
-        payload = parse_json_output(result.stdout)
-        if payload is None:
-            detail = (result.stderr or result.stdout).strip()[-2000:]
-            return AgentResult(ok=False, text="", error=f"exit {result.returncode}: {detail or 'no output'}")
-        is_error = bool(payload.get("is_error")) or result.returncode != 0
-        text = str(payload.get("result") or "")
-        return AgentResult(
-            ok=not is_error,
-            text=text,
-            session_id=payload.get("session_id"),
-            cost_usd=float(payload.get("total_cost_usd") or 0.0),
-            num_turns=int(payload.get("num_turns") or 0),
-            error=_error_text(payload, text, result.returncode, result.stderr) if is_error else None,
-            raw=payload,
-        )
+
+STDERR_TAIL = 4000
+
+
+def interpret(result: CommandResult) -> AgentResult:
+    """Turn the output of `claude -p --output-format json` into an AgentResult."""
+    payload = parse_json_output(result.stdout)
+    if payload is None:
+        detail = (result.stderr or result.stdout).strip()[-2000:]
+        return AgentResult(ok=False, text="", error=f"exit {result.returncode}: {detail or 'no output'}")
+    is_error = bool(payload.get("is_error")) or result.returncode != 0
+    text = str(payload.get("result") or "")
+    return AgentResult(
+        ok=not is_error,
+        text=text,
+        session_id=payload.get("session_id"),
+        cost_usd=float(payload.get("total_cost_usd") or 0.0),
+        num_turns=int(payload.get("num_turns") or 0),
+        error=_error_text(payload, text, result.returncode, result.stderr) if is_error else None,
+        raw=payload,
+    )
 
 
 def _error_text(payload: dict[str, Any], text: str, returncode: int, stderr: str) -> str:

@@ -30,8 +30,9 @@ ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
 ## 실행 기록
 
 claude를 실행할 때마다 `.ccorch/logs/<작업 id>/<번호>-<종류>.json`에 기록이 남습니다.
-종류는 `worker`(첫 작업), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
-파일에는 보낸 프롬프트, 마지막 응답, 오류, 비용, 세션 id, 걸린 시간, 실행 위치, claude 인자가 들어 있습니다.
+종류는 `worker`(작업 실행과 재시도), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
+파일에는 보낸 프롬프트, 마지막 응답, 오류, 종료 코드, 비용, 세션 id, 걸린 시간, 실행 위치, claude 인자,
+claude가 돌려준 JSON 나머지(`raw`)와 stderr 끝부분이 들어 있습니다.
 작업이 `failed`나 `needs_human`으로 끝나면 여기서 에이전트가 무엇을 받고 무엇을 답했는지 볼 수 있습니다.
 
 ```
@@ -39,8 +40,12 @@ ls .ccorch/logs/add-tests/
 # 001-worker.json  002-review.json  003-fix.json  004-review.json
 ```
 
+번호는 여러 번의 `ccorch run`과 `ccorch reset`을 거쳐도 이어지고, 기존 파일을 덮어쓰지 않습니다.
+기록은 저절로 지워지지 않습니다. 리뷰 기록에는 매번 diff 전체가 들어가니, 필요 없어지면 `.ccorch/logs`를 직접 지우세요.
+
 기록 쓰기에 실패해도(디스크 부족, 권한) 경고만 한 번 출력하고 작업은 계속됩니다.
 프롬프트와 응답이 그대로 남으니, 이 폴더를 공유할 때는 내용을 먼저 확인하세요.
+`ccorch plan`만 먼저 실행해도 기록 폴더에 `.gitignore`가 생겨 커밋에 섞이지 않습니다.
 
 ## 준비물
 
