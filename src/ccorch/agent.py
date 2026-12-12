@@ -24,7 +24,12 @@ class AgentResult:
 
 
 class ClaudeAgent:
-    """Invokes the Claude Code CLI in print mode inside a working directory."""
+    """Invokes the Claude Code CLI in print mode inside a working directory.
+
+    The prompt is sent on stdin rather than as an argument, so long prompts (a review prompt
+    carries a whole diff) cannot hit the OS limit on argument length, and a prompt that starts
+    with "-" is never parsed as a flag.
+    """
 
     def __init__(self, config: AgentConfig, runner: CommandRunner):
         self.config = config
@@ -32,7 +37,6 @@ class ClaudeAgent:
 
     def build_args(
         self,
-        prompt: str,
         *,
         resume: str | None = None,
         allowed_tools: Sequence[str] | None = None,
@@ -40,7 +44,7 @@ class ClaudeAgent:
         append_system_prompt: str | None = None,
     ) -> list[str]:
         cfg = self.config
-        args = [*cfg.command, "-p", prompt, "--output-format", "json"]
+        args = [*cfg.command, "-p", "--output-format", "json"]
         args += ["--permission-mode", permission_mode or cfg.permission_mode]
         tools = cfg.allowed_tools if allowed_tools is None else allowed_tools
         if tools:
@@ -53,12 +57,12 @@ class ClaudeAgent:
             args += ["--append-system-prompt", append_system_prompt]
         if resume:
             args += ["--resume", resume]
-        args += cfg.extra_args
+        args += list(cfg.extra_args)
         return args
 
     def run(self, prompt: str, cwd: Path, **options: Any) -> AgentResult:
-        args = self.build_args(prompt, **options)
-        result = self.runner.run(args, cwd=cwd, timeout=self.config.timeout_seconds)
+        args = self.build_args(**options)
+        result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
         payload = parse_json_output(result.stdout)
         if payload is None:
             detail = (result.stderr or result.stdout).strip()[-2000:]
@@ -71,9 +75,25 @@ class ClaudeAgent:
             session_id=payload.get("session_id"),
             cost_usd=float(payload.get("total_cost_usd") or 0.0),
             num_turns=int(payload.get("num_turns") or 0),
-            error=(text or f"exit {result.returncode}") if is_error else None,
+            error=_error_text(payload, text, result.returncode, result.stderr) if is_error else None,
             raw=payload,
         )
+
+
+def _error_text(payload: dict[str, Any], text: str, returncode: int, stderr: str) -> str:
+    """Best available reason for a failed run (error results often carry no `result` text)."""
+    parts = []
+    subtype = payload.get("subtype")
+    if subtype and subtype != "success":
+        parts.append(str(subtype))
+    errors = payload.get("errors")
+    if isinstance(errors, list):
+        parts += [str(e) for e in errors if e]
+    if text:
+        parts.append(text)
+    if not parts:
+        parts.append((stderr or "").strip()[-500:] or f"exit {returncode}")
+    return ": ".join(parts)
 
 
 def parse_json_output(stdout: str) -> dict[str, Any] | None:
@@ -82,18 +102,23 @@ def parse_json_output(stdout: str) -> dict[str, Any] | None:
     if not text:
         return None
     candidates = [text] + [line for line in reversed(text.splitlines()) if line.lstrip().startswith("{")]
+    fallback: dict[str, Any] | None = None
     for candidate in candidates:
         try:
             value = json.loads(candidate)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, dict):
-            return value
         if isinstance(value, list):  # stream-json style: take the last result message
-            for item in reversed(value):
-                if isinstance(item, dict) and item.get("type") == "result":
-                    return item
-    return None
+            value = next(
+                (i for i in reversed(value) if isinstance(i, dict) and i.get("type") == "result"), None
+            )
+        if not isinstance(value, dict):
+            continue
+        if value.get("type") == "result":
+            return value
+        if fallback is None:
+            fallback = value
+    return fallback
 
 
 WORKER_SYSTEM_PROMPT = (

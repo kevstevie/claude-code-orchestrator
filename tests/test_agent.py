@@ -9,8 +9,8 @@ from fakes import FakeRunner, claude_json
 
 def test_build_args_defaults():
     agent = ClaudeAgent(AgentConfig(), FakeRunner())
-    args = agent.build_args("hello")
-    assert args[:5] == ["claude", "-p", "hello", "--output-format", "json"]
+    args = agent.build_args()
+    assert args[:4] == ["claude", "-p", "--output-format", "json"]
     assert args[args.index("--permission-mode") + 1] == "acceptEdits"
     assert args[args.index("--allowedTools") + 1] == "Read,Edit,Write,Glob,Grep,Bash"
     assert "--model" not in args and "--resume" not in args
@@ -19,7 +19,7 @@ def test_build_args_defaults():
 def test_build_args_options():
     cfg = AgentConfig(command=["npx", "claude"], model="sonnet", max_budget_usd=2.5, extra_args=["--verbose"])
     args = ClaudeAgent(cfg, FakeRunner()).build_args(
-        "p", resume="abc", allowed_tools=["Read"], permission_mode="plan", append_system_prompt="sys"
+        resume="abc", allowed_tools=["Read"], permission_mode="plan", append_system_prompt="sys"
     )
     assert args[:2] == ["npx", "claude"]
     assert args[args.index("--model") + 1] == "sonnet"
@@ -32,14 +32,17 @@ def test_build_args_options():
 
 
 def test_empty_tool_list_omits_flag():
-    args = ClaudeAgent(AgentConfig(), FakeRunner()).build_args("p", allowed_tools=[])
+    args = ClaudeAgent(AgentConfig(), FakeRunner()).build_args(allowed_tools=[])
     assert "--allowedTools" not in args
 
 
 def test_run_parses_success(tmp_path):
     runner = FakeRunner(lambda args, cwd, input: (0, claude_json(result="all good", cost=0.25, turns=7)))
-    result = ClaudeAgent(AgentConfig(timeout_seconds=99), runner).run("p", cwd=tmp_path)
+    result = ClaudeAgent(AgentConfig(timeout_seconds=99), runner).run("-starts with a dash", cwd=tmp_path)
     assert result.ok and result.text == "all good"
+    # the prompt goes over stdin, never into argv
+    assert runner.calls[0]["input"] == "-starts with a dash"
+    assert "-starts with a dash" not in runner.calls[0]["args"]
     assert result.session_id == "sess-1"
     assert result.cost_usd == 0.25 and result.num_turns == 7
     assert runner.calls[0]["cwd"] == tmp_path
@@ -51,6 +54,22 @@ def test_run_reports_agent_errors(tmp_path):
     result = ClaudeAgent(AgentConfig(), runner).run("p", cwd=tmp_path)
     assert not result.ok
     assert result.error == "Authentication error"
+
+
+def test_error_result_without_text_keeps_its_reason(tmp_path):
+    payload = '{"type": "result", "subtype": "error_max_budget_usd", "is_error": true, "errors": ["budget hit"]}'
+    runner = FakeRunner(lambda args, cwd, input: (1, payload))
+    result = ClaudeAgent(AgentConfig(), runner).run("p", cwd=tmp_path)
+    assert not result.ok
+    assert result.error == "error_max_budget_usd: budget hit"
+
+
+def test_exit_code_and_is_error_disagree(tmp_path):
+    runner = FakeRunner(lambda args, cwd, input: (2, claude_json(result="partial", is_error=False)))
+    assert not ClaudeAgent(AgentConfig(), runner).run("p", cwd=tmp_path).ok
+    runner = FakeRunner(lambda args, cwd, input: (0, claude_json(result="", is_error=True), "boom"))
+    result = ClaudeAgent(AgentConfig(), runner).run("p", cwd=tmp_path)
+    assert not result.ok and result.error == "boom"
 
 
 def test_run_without_json_output(tmp_path):
@@ -66,6 +85,9 @@ def test_parse_json_output_variants():
     assert parse_json_output("warning: x\n" + claude_json(result="r"))["result"] == "r"
     stream = '[{"type":"system"},{"type":"result","result":"last"}]'
     assert parse_json_output(stream)["result"] == "last"
+    # a stray JSON log line after the result does not replace it
+    noisy = claude_json(result="real") + '\n{"level": "debug", "msg": "hook ran"}'
+    assert parse_json_output(noisy)["result"] == "real"
 
 
 def test_prompts_include_task_details():
