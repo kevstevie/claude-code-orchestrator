@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Sequence
 
 from . import __version__
-from .agent import ClaudeAgent
+from .agent import ClaudeAgent, Usage
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
 from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
@@ -17,7 +17,7 @@ from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
 from .runlog import RunRecorder
 from .verify import Verifier
-from .state import StateError, StateStore, TaskStatus, run_lock
+from .state import StateError, StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, PlanError, load_plan, save_plan
 from .worktree import WorktreeError, WorktreeManager
 
@@ -238,13 +238,40 @@ def cmd_status(args: argparse.Namespace) -> int:
         if s.verify_passed is not None:
             rounds = f", {s.verify_rounds} fix" if s.verify_rounds else ""
             extra.append(f"verify {'ok' if s.verify_passed else 'failed'}{rounds}")
+        cache = format_cache(task_usage(s))
+        if cache:
+            extra.append(cache)
         if s.error:
             extra.append(s.error.splitlines()[0][:100])
         print(f"{s.id:<{width}}  {s.status.value:<11}  ${s.cost_usd:>6.2f}  {'  '.join(extra)}")
+    total = sum((task_usage(s) for s in states), Usage())
+    line = f"\ntotal: ${sum(s.cost_usd for s in states):.2f}"
+    if total.total_input_tokens or total.output_tokens:  # state from before tokens were recorded has none
+        line += f", {format_tokens(total)}"
+    print(line)
     logs = logs_path(root, config)
     if logs.is_dir():
         print(f"\nrun logs: {logs}/<task>/")
     return 0
+
+
+def task_usage(state: TaskState) -> Usage:
+    return Usage(state.input_tokens, state.output_tokens, state.cache_write_tokens, state.cache_read_tokens)
+
+
+def format_cache(usage: Usage) -> str:
+    ratio = usage.cache_hit_ratio
+    return "" if ratio is None else f"cache {ratio:.0%}"
+
+
+def format_tokens(usage: Usage) -> str:
+    """e.g. "input 120,400 tokens (cache read 80%, cache write 12,000), output 3,100"."""
+    parts = [f"input {usage.total_input_tokens:,} tokens"]
+    ratio = usage.cache_hit_ratio
+    if ratio is not None:
+        parts[0] += f" (cache read {ratio:.0%}, cache write {usage.cache_write_tokens:,})"
+    parts.append(f"output {usage.output_tokens:,}")
+    return ", ".join(parts)
 
 
 def cmd_reset(args: argparse.Namespace) -> int:

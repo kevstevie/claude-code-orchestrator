@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from .agent import task_prompt
 from .config import ConfigError, VerifyConfig
 from .proc import CommandRunner
 from .runlog import RunRecorder
@@ -102,10 +103,12 @@ def fenced(text: str) -> list[str]:
     return [fence, text, fence]
 
 
-def verify_fix_prompt(task: Task, command: str, result: VerifyResult, include_task: bool = False) -> str:
+def verify_fix_prompt(
+    task: Task, command: str, result: VerifyResult, include_task: bool = False, goal: str = ""
+) -> str:
     lines = [f"The verification command for task {task.id} ({task.title}) did not pass: {describe(result, command)}."]
-    if include_task:  # no session to resume, so restate what the task was
-        lines += ["", "The task was:", task.prompt]
+    if include_task:  # a new session: restate the task exactly as the first run got it
+        lines += ["", "The task was:", "", task_prompt(task, goal)]
     lines += ["", "End of its output:"] + fenced(result.output or "(no output)") + [
         "",
         "Fix the code so the command passes. Do not delete, skip or weaken tests or checks to make it pass. "

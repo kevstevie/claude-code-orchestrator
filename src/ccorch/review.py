@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from .agent import WRITE_TOOLS, AgentResult, ClaudeAgent, read_only_tools
+from .agent import WRITE_TOOLS, AgentResult, ClaudeAgent, Usage, read_only_tools
 from .config import ReviewConfig
 from .jsonextract import extract_last_json
 from .tasks import Task
@@ -28,6 +28,7 @@ class ReviewVerdict:
     # True when no real verdict exists (the run failed or its answer could not be parsed).
     # Such a verdict is never an approval and must not be sent to the worker as review comments.
     error: bool = False
+    usage: Usage = field(default_factory=Usage)
 
 
 def review_prompt(task: Task, diff: str, goal: str = "", verification: str = "") -> str:
@@ -103,9 +104,12 @@ class Reviewer:
                 summary=f"The review run failed: {result.error}",
                 cost_usd=result.cost_usd,
                 error=True,
+                usage=result.usage,
             )
         verdict = parse_verdict(result.text)
-        return ReviewVerdict(verdict.approved, verdict.summary, verdict.comments, result.cost_usd, verdict.error)
+        return ReviewVerdict(
+            verdict.approved, verdict.summary, verdict.comments, result.cost_usd, verdict.error, result.usage
+        )
 
 
 def format_review_comment(verdict: ReviewVerdict, round_number: int, max_rounds: int) -> str:

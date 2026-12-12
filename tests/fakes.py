@@ -48,9 +48,10 @@ class FakeClaude:
     the agent's final text (or ok flag and text). The default writes <task-id>.txt.
     """
 
-    def __init__(self, real_runner, behaviour=None):
+    def __init__(self, real_runner, behaviour=None, usage=None):
         self.real = real_runner
         self.behaviour = behaviour or default_behaviour
+        self.usage = usage  # the `usage` object every fake result reports, if any
         self.claude_calls: list[dict] = []
 
     def run(self, args, cwd=None, input=None, timeout=None, env=None):
@@ -65,7 +66,8 @@ class FakeClaude:
         self.claude_calls.append({"args": args, "cwd": cwd, "prompt": prompt, "task_id": task_id})
         out = self.behaviour(task_id, prompt, cwd, args)
         ok, text = out if isinstance(out, tuple) else (True, out)
-        return CommandResult(args, 0 if ok else 1, claude_json(result=text, is_error=not ok), "")
+        extra = {"usage": self.usage} if self.usage is not None else {}
+        return CommandResult(args, 0 if ok else 1, claude_json(result=text, is_error=not ok, **extra), "")
 
 
 def default_behaviour(task_id, prompt, cwd, args):
