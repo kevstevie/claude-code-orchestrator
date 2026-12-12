@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Sequence
 
 from .config import AgentConfig
 from .proc import CommandRunner
+from .runlog import RunRecorder
 from .tasks import Task
 
 
@@ -31,9 +33,10 @@ class ClaudeAgent:
     with "-" is never parsed as a flag.
     """
 
-    def __init__(self, config: AgentConfig, runner: CommandRunner):
+    def __init__(self, config: AgentConfig, runner: CommandRunner, recorder: RunRecorder | None = None):
         self.config = config
         self.runner = runner
+        self.recorder = recorder
 
     def build_args(
         self,
@@ -65,8 +68,27 @@ class ClaudeAgent:
             args += list(cfg.extra_args)
         return args
 
-    def run(self, prompt: str, cwd: Path, **options: Any) -> AgentResult:
+    def run(self, prompt: str, cwd: Path, *, label: tuple[str, str] | None = None, **options: Any) -> AgentResult:
+        """Run claude once. `label` is (task id, kind of run) for the run log."""
         args = self.build_args(**options)
+        started = time.monotonic()
+        agent_result = self._run(args, prompt, cwd)
+        if self.recorder is not None and label is not None:
+            self.recorder.record(label[0], label[1], {
+                "cwd": str(cwd),
+                "args": args,
+                "duration_seconds": round(time.monotonic() - started, 1),
+                "ok": agent_result.ok,
+                "session_id": agent_result.session_id,
+                "cost_usd": agent_result.cost_usd,
+                "num_turns": agent_result.num_turns,
+                "error": agent_result.error,
+                "prompt": prompt,
+                "result": agent_result.text,
+            })
+        return agent_result
+
+    def _run(self, args: list[str], prompt: str, cwd: Path) -> AgentResult:
         result = self.runner.run(args, cwd=cwd, input=prompt, timeout=self.config.timeout_seconds)
         payload = parse_json_output(result.stdout)
         if payload is None:

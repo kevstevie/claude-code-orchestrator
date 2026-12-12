@@ -21,11 +21,26 @@ ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_par
     5. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
        변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 리뷰
        (max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
-ccorch status           → 작업별 상태, 비용, PR
+ccorch status           → 작업별 상태, 비용, PR, 실행 기록 위치
 ```
 
 상태는 `.ccorch/state.json`에 저장됩니다. 중단된 실행은 다시 `ccorch run`을 하면 이어서 진행합니다.
 이미 커밋까지 끝난 작업은 에이전트를 다시 부르지 않습니다.
+
+## 실행 기록
+
+claude를 실행할 때마다 `.ccorch/logs/<작업 id>/<번호>-<종류>.json`에 기록이 남습니다.
+종류는 `worker`(첫 작업), `fix`(리뷰 수정), `review`, `plan`(계획 세우기, `_plan` 폴더)입니다.
+파일에는 보낸 프롬프트, 마지막 응답, 오류, 비용, 세션 id, 걸린 시간, 실행 위치, claude 인자가 들어 있습니다.
+작업이 `failed`나 `needs_human`으로 끝나면 여기서 에이전트가 무엇을 받고 무엇을 답했는지 볼 수 있습니다.
+
+```
+ls .ccorch/logs/add-tests/
+# 001-worker.json  002-review.json  003-fix.json  004-review.json
+```
+
+기록 쓰기에 실패해도(디스크 부족, 권한) 경고만 한 번 출력하고 작업은 계속됩니다.
+프롬프트와 응답이 그대로 남으니, 이 폴더를 공유할 때는 내용을 먼저 확인하세요.
 
 ## 준비물
 
@@ -88,7 +103,7 @@ depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시
 | `ccorch show PLAN` | 계획 검증, 실행 순서 출력 |
 | `ccorch plan GOAL [-o plan.json] [--max-tasks N] [--force]` | 플래너로 계획 작성. 응답을 쓸 수 없으면 `.ccorch/planner-output.txt`에 원문 저장 |
 | `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도. `needs_human` 작업은 `--only`로 이름을 지정할 때만 다시 시도 |
-| `ccorch status` | 마지막 실행 상태 |
+| `ccorch status` | 마지막 실행 상태와 실행 기록 위치 |
 | `ccorch reset ID ...` | 작업을 pending으로 되돌리고 커밋 기록을 지움. 다음 실행은 원격 브랜치를 복원하지 않으므로, 완전히 새로 시작하려면 로컬과 원격의 `ccorch/<id>` 브랜치도 지웁니다 |
 
 종료 코드: 모든 작업 성공 0, 실패나 사람 확인 필요 1, 설정이나 계획 오류 2.
@@ -141,7 +156,7 @@ allowed_tools = ["Read", "Glob", "Grep"]
 - 리뷰 판정은 응답의 마지막 JSON 블록만 인정합니다. 판정을 읽을 수 없거나 리뷰 실행이 실패하면 승인으로 보지 않고 바로 `needs_human`이 됩니다.
 - 같은 상태 폴더로 두 실행이 겹치지 않도록 `.ccorch/run.lock`을 잡습니다.
 - 각 claude 실행에는 시간 제한이 있고, 시간이 지나면 프로세스 그룹 전체를 종료합니다. 비용 한도는 `agent.max_budget_usd`로 걸 수 있습니다.
-- `.ccorch/`는 `.git/info/exclude`에 추가되어 커밋되지 않습니다.
+- `.ccorch/`(상태, 워크트리, 실행 기록)는 `.git/info/exclude`에 추가되어 커밋되지 않습니다.
 
 ## 비용
 
@@ -173,6 +188,7 @@ src/ccorch/
   state.py         .ccorch/state.json, 실행 잠금
   jsonextract.py   모델 응답에서 마지막 JSON 객체 추출
   proc.py          서브프로세스 실행 (시간 제한, 프로세스 그룹 종료)
+  runlog.py        claude 실행 기록 (.ccorch/logs)
 ```
 
 ## 개발

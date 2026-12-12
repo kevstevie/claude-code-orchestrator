@@ -217,6 +217,7 @@ class Orchestrator:
         result = self.agent.run(
             prompt,
             cwd=path,
+            label=(task.id, "worker"),
             resume=previous.session_id,
             append_system_prompt=WORKER_SYSTEM_PROMPT,
         )
@@ -262,6 +263,7 @@ class Orchestrator:
             fix = self.agent.run(
                 fix_prompt(task, verdict.comments, verdict.summary, include_task=session is None),
                 cwd=path,
+                label=(task.id, "fix"),
                 resume=session,
                 append_system_prompt=WORKER_SYSTEM_PROMPT,
             )
