@@ -15,6 +15,7 @@ from .orchestrator import Orchestrator, state_path
 from .planner import Planner, PlannerOutputError
 from .proc import CommandRunner, SubprocessRunner
 from .review import Reviewer
+from .runlog import RunRecorder
 from .state import StateError, StateStore, TaskStatus
 from .tasks import Plan, PlanError, load_plan, save_plan
 from .worktree import WorktreeError, WorktreeManager
@@ -104,12 +105,16 @@ def repo_root(runner: CommandRunner) -> Path:
     return Path(result.stdout.strip())
 
 
+def logs_path(root: Path, config: Config) -> Path:
+    return root / config.state_dir / "logs"
+
+
 def build_orchestrator(
     config: Config, plan: Plan, runner: CommandRunner | None = None, root: Path | None = None
 ) -> Orchestrator:
     runner = runner or SubprocessRunner()
     root = root or repo_root(runner)
-    agent = ClaudeAgent(config.agent, runner)
+    agent = ClaudeAgent(config.agent, runner, recorder=RunRecorder(logs_path(root, config)))
     return Orchestrator(
         config=config,
         plan=plan,
@@ -147,7 +152,8 @@ def cmd_plan(args: argparse.Namespace) -> int:
     runner = SubprocessRunner()
     root = repo_root(runner)
     max_tasks = args.max_tasks or config.planner.max_tasks
-    planner = Planner(ClaudeAgent(config.agent, runner), allowed_tools=config.planner.allowed_tools)
+    agent = ClaudeAgent(config.agent, runner, recorder=RunRecorder(logs_path(root, config)))
+    planner = Planner(agent, allowed_tools=config.planner.allowed_tools)
     try:
         plan, cost = planner.plan(args.goal, cwd=root, max_tasks=max_tasks)
     except PlannerOutputError as exc:
@@ -193,7 +199,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     config = load_config(args.config)
-    path = state_path(repo_root(SubprocessRunner()), config)
+    root = repo_root(SubprocessRunner())
+    path = state_path(root, config)
     if not path.exists():
         print("no runs yet")
         return 0
@@ -209,6 +216,9 @@ def cmd_status(args: argparse.Namespace) -> int:
         if s.error:
             extra.append(s.error.splitlines()[0][:100])
         print(f"{s.id:<{width}}  {s.status.value:<11}  ${s.cost_usd:>6.2f}  {'  '.join(extra)}")
+    logs = logs_path(root, config)
+    if logs.is_dir():
+        print(f"\nrun logs: {logs}/<task>/")
     return 0
 
 

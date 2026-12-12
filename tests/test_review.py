@@ -104,7 +104,8 @@ def scripted_claude(review_results):
     return behaviour
 
 
-def build(repo, behaviour, max_fix_rounds=2, github=False, ready=False, tasks=None, log=None, review=True):
+def build(repo, behaviour, max_fix_rounds=2, github=False, ready=False, tasks=None, log=None, review=True,
+          recorder=None):
     config = config_from_dict({
         "review": {"max_fix_rounds": max_fix_rounds},
         "github": {"enabled": github, "ready_when_approved": ready},
@@ -112,7 +113,7 @@ def build(repo, behaviour, max_fix_rounds=2, github=False, ready=False, tasks=No
     plan = Plan.from_dict({"goal": "g", "tasks": tasks or [{"id": "a", "title": "A", "prompt": "do a"}]})
     fake = FakeClaude(SubprocessRunner(), behaviour)
     runner = FakeGh(fake)
-    agent = ClaudeAgent(config.agent, runner)
+    agent = ClaudeAgent(config.agent, runner, recorder=recorder)
     orch = Orchestrator(
         config=config,
         plan=plan,
@@ -161,6 +162,16 @@ def test_never_approved_needs_human(repo):
     assert "review not approved" in state.error
     # cost of worker, two reviews and one fix is recorded
     assert state.cost_usd == pytest.approx(0.04)
+
+
+def test_review_loop_logs_every_run_in_order(repo, tmp_path):
+    from ccorch.runlog import RunRecorder
+
+    recorder = RunRecorder(tmp_path / "logs")
+    orch, _, _ = build(repo, scripted_claude([(False, ["x"]), (True,)]), recorder=recorder)
+    assert orch.run().ok
+    names = sorted(p.name for p in (tmp_path / "logs" / "a").glob("*.json"))
+    assert names == ["001-worker.json", "002-review.json", "003-fix.json", "004-review.json"]
 
 
 def test_zero_fix_rounds_means_review_only(repo):

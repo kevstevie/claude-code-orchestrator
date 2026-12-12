@@ -96,6 +96,9 @@ def test_run_and_status_with_fake_claude(repo, monkeypatch, capsys):
     assert main(["-c", str(config), "status"]) == 0
     out = capsys.readouterr().out
     assert "a" in out and "succeeded" in out and "$  0.50" in out
+    assert "run logs:" in out
+    worker_log = repo / ".ccorch" / "logs" / "a" / "001-worker.json"
+    assert worker_log.exists() and "Task ID: a" in worker_log.read_text()
     assert main(["-c", str(config), "reset", "a"]) == 0
     assert "a: pending" in capsys.readouterr().out
     assert main(["-c", str(config), "reset", "nope"]) == 2

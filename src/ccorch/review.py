@@ -88,6 +88,7 @@ class Reviewer:
         result: AgentResult = self.agent.run(
             review_prompt(task, diff, goal),
             cwd=cwd,
+            label=(task.id, "review"),
             allowed_tools=read_only_tools(self.config.allowed_tools),
             disallowed_tools=WRITE_TOOLS,
             permission_mode="plan",

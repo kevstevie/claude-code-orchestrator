@@ -92,6 +92,10 @@ def parse_plan(text: str, goal: str, max_tasks: int) -> Plan:
     return plan
 
 
+# Task ids never start with "_", so planner logs cannot collide with a task's logs.
+PLAN_LOG_ID = "_plan"
+
+
 class Planner:
     def __init__(self, agent: ClaudeAgent, allowed_tools=("Read", "Glob", "Grep")):
         self.agent = agent
@@ -101,6 +105,7 @@ class Planner:
         result = self.agent.run(
             planner_prompt(goal, max_tasks),
             cwd=cwd,
+            label=(PLAN_LOG_ID, "plan"),
             allowed_tools=self.allowed_tools,
             disallowed_tools=WRITE_TOOLS,
             permission_mode="plan",
