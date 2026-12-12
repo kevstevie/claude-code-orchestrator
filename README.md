@@ -124,6 +124,7 @@ depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시
 ```toml
 max_parallel = 2          # 동시에 실행할 에이전트 수
 state_dir = ".ccorch"
+# max_total_cost_usd = 20.0  # 한 번의 ccorch run이 이만큼 쓰면 새 유료 실행을 시작하지 않음
 
 [agent]                   # 작업 에이전트
 command = ["claude"]
@@ -198,6 +199,19 @@ timeout_seconds = 900
 모든 단계가 실제 Claude Code 실행이라 비용이 듭니다. 작업 하나당 최소 작업 실행 1회와 리뷰 1회이고,
 리뷰 수정 라운드마다 수정 1회와 리뷰 1회, 검증 수정 라운드마다 수정 1회가 더해집니다(검증 명령 자체는 claude를 부르지 않습니다). `ccorch status`와 실행 요약에 누적 비용(`total_cost_usd`)이 나옵니다.
 처음에는 `max_parallel = 1`, 작은 계획, `max_budget_usd`로 시작하길 권합니다.
+
+### 실행 전체 한도 (`max_total_cost_usd`)
+
+`agent.max_budget_usd`는 claude 실행 한 번의 한도이고, `max_total_cost_usd`는 `ccorch run` 한 번이 쓸 수 있는 총액입니다.
+이번 실행에서 쓴 비용(모든 작업 합계)이 한도에 닿으면:
+
+- 새 작업을 시작하지 않습니다. 시작하지 않은 작업은 `pending`으로 남습니다.
+- 진행 중인 작업은 다음 유료 단계(리뷰, 리뷰 수정, 검증 수정) 직전에 멈추고 `pending`으로 돌아갑니다. 이미 커밋한 작업은 그대로 남습니다.
+- 실행 요약에 `budget reached`와 끝나지 않은 작업이 나오고, 종료 코드는 1입니다.
+
+다시 `ccorch run`을 하면 새 한도로 이어서 진행하고, 커밋까지 끝난 작업은 에이전트를 다시 부르지 않습니다.
+한도는 실행이 끝난 뒤의 비용으로 확인하므로, 이미 시작된 claude 실행은 멈추지 않습니다. `max_parallel`개 작업이 동시에 돌고 있으면
+그만큼 한도를 넘을 수 있으니, 실행 한 번의 상한이 필요하면 `agent.max_budget_usd`와 함께 쓰세요.
 
 ## 알려진 한계
 

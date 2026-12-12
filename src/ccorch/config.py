@@ -84,6 +84,7 @@ class PlannerConfig:
 class Config:
     max_parallel: int = 2
     state_dir: str = ".ccorch"
+    max_total_cost_usd: float | None = None
     agent: AgentConfig = field(default_factory=AgentConfig)
     git: GitConfig = field(default_factory=GitConfig)
     github: GitHubConfig = field(default_factory=GitHubConfig)
@@ -94,6 +95,8 @@ class Config:
     def __post_init__(self) -> None:
         if self.max_parallel < 1:
             raise ConfigError("max_parallel must be >= 1")
+        if self.max_total_cost_usd is not None and self.max_total_cost_usd <= 0:
+            raise ConfigError("max_total_cost_usd must be > 0 when set")
         if self.review.max_fix_rounds < 0:
             raise ConfigError("review.max_fix_rounds must be >= 0")
         if self.planner.max_tasks < 1:
@@ -172,6 +175,7 @@ EXAMPLE_CONFIG = """\
 # claude-code-orchestrator configuration
 max_parallel = 2          # how many Claude Code agents run at once
 state_dir = ".ccorch"     # where the run state file (state.json) is kept
+# max_total_cost_usd = 20.0   # stop starting paid runs once one `ccorch run` has spent this much
 
 [agent]
 command = ["claude"]      # headless Claude Code CLI
