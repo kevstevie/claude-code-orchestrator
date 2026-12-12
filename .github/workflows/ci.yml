@@ -21,3 +21,4 @@ jobs:
           python-version: ${{ matrix.python-version }}
       - run: python -m pip install -e ".[dev]"
       - run: python -m pytest -q
+      - run: ccorch eval check bench/

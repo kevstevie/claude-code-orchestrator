@@ -1,0 +1,33 @@
+goal = "An in-memory stock inventory for a small shop, in inventory.py."
+
+[[tasks]]
+id = "add-stock"
+title = "Add stock and read quantities"
+prompt = "Give the Inventory class in inventory.py the methods add(name, quantity, unit_price), quantity(name) and names()."
+acceptance = [
+  "quantity must be an int of at least 1 and unit_price a number of at least 0 (bool is neither); otherwise ValueError and nothing changes",
+  "Adding a name that already exists adds to its quantity and replaces its unit price",
+  "quantity(name) is 0 for an unknown name, and names() returns the stocked names sorted",
+]
+
+[[tasks]]
+id = "remove-stock"
+title = "Remove stock"
+prompt = "Add Inventory.remove(name, quantity) to inventory.py."
+depends_on = ["add-stock"]
+acceptance = [
+  "quantity must be an int of at least 1; otherwise ValueError",
+  "Removing an unknown name or more than is in stock raises ValueError and leaves the inventory unchanged",
+  "A name whose quantity reaches 0 is no longer listed by names()",
+]
+
+[[tasks]]
+id = "report"
+title = "Stock value and report"
+prompt = "Add Inventory.total_value(), Inventory.low_stock(threshold) and Inventory.report() to inventory.py."
+depends_on = ["remove-stock"]
+acceptance = [
+  "total_value() is the sum of quantity times unit price, rounded to 2 decimals (0 when empty)",
+  "low_stock(threshold) returns the sorted names whose quantity is below threshold",
+  "report() returns one line per name in sorted order, formatted as 'name: quantity @ price' with the price to 2 decimals, then a last line 'total: value' with 2 decimals, joined with newlines",
+]

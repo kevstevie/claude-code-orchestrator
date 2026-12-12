@@ -1,0 +1,4 @@
+description = "Three independent text helpers in separate modules (parallel tasks)"
+check = ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+visible_check = ["python3", "-m", "unittest", "test_visible"]
+timeout_seconds = 120

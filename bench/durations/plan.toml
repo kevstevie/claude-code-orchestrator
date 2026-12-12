@@ -1,0 +1,20 @@
+goal = "Make durations.py reliable: it parses and formats durations such as 1h30m."
+
+[[tasks]]
+id = "fix-durations"
+title = "Fix the reported duration bugs"
+prompt = """Users reported these bugs in durations.py:
+
+1. parse_duration("abc") and parse_duration("1h foo") return a number instead of failing.
+2. parse_duration("1m1h") and parse_duration("1h1h") are accepted, though units must appear at most once each, in the order h, m, s.
+3. parse_duration("1H30M") fails; units should be case-insensitive.
+4. format_duration(0) returns an empty string.
+5. format_duration(-5) returns nonsense instead of failing.
+
+Fix them, keep the existing tests passing, and add tests for each bug."""
+acceptance = [
+  "parse_duration raises ValueError for any text that is not one or more of <number>h, <number>m, <number>s in that order, each at most once; spaces between and around parts are allowed",
+  "Units are case-insensitive",
+  "format_duration(0) is '0s', and a negative or non-int value raises ValueError",
+  "format_duration(parse_duration(x)) gives the canonical form, such as 1h30m for 90m",
+]

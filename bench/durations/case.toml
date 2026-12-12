@@ -1,0 +1,4 @@
+description = "Fix reported bugs in existing code without breaking what works"
+check = ["python3", "-m", "unittest", "discover", "-s", ".", "-p", "test_*.py"]
+visible_check = ["python3", "-m", "unittest", "test_durations"]
+timeout_seconds = 120

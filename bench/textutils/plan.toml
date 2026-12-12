@@ -1,0 +1,31 @@
+goal = "A small library of text helpers: slugs, word wrapping and roman numerals."
+
+[[tasks]]
+id = "slugify"
+title = "Implement slugify"
+prompt = "Implement slugify(text) in slugify.py. It turns any text into a URL slug."
+acceptance = [
+  "Letters become lowercase and accents are removed (Café becomes cafe)",
+  "Only ASCII letters and digits are kept; every run of other characters becomes a single hyphen",
+  "There is no hyphen at the start or the end, and text with nothing to keep gives an empty string",
+]
+
+[[tasks]]
+id = "wrap"
+title = "Implement word wrapping"
+prompt = "Implement wrap(text, width) in wrap.py. It returns the text as a list of lines no longer than width."
+acceptance = [
+  "Words are separated by single spaces; any run of whitespace in the input counts as one break",
+  "Lines are filled greedily, and a word is never split unless it is longer than width, in which case it is cut into width-sized pieces",
+  "Empty or whitespace-only text gives an empty list, and a width below 1 raises ValueError",
+]
+
+[[tasks]]
+id = "roman"
+title = "Implement roman numerals"
+prompt = "Implement to_roman(number) and from_roman(text) in roman.py."
+acceptance = [
+  "to_roman works for whole numbers 1 to 3999 and raises ValueError outside that range; a non-int (including bool) raises TypeError",
+  "from_roman accepts only canonical numerals in upper case (IV, not IIII or iv) and raises ValueError for anything else, including an empty string",
+  "from_roman(to_roman(n)) == n for every n from 1 to 3999",
+]
