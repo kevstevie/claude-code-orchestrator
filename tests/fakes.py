@@ -102,8 +102,10 @@ class FakeGh:
             return CommandResult(args, 0, json.dumps(items), "")
         if (kind, action) == ("pr", "list"):
             head = _opt(args, "--head")
+            base = _opt(args, "--base") if "--base" in args else None
             items = [{"number": n, "url": f"https://github.com/o/r/pull/{n}"}
-                     for n, pr in self.prs.items() if pr["head"] == head]
+                     for n, pr in self.prs.items()
+                     if pr["head"] == head and pr["open"] and base in (None, pr["base"])]
             return CommandResult(args, 0, json.dumps(items), "")
         if (kind, action) == ("label", "create"):
             self.labels.append(args[3])
@@ -120,6 +122,7 @@ class FakeGh:
                 "base": _opt(args, "--base"),
                 "body": input,
                 "draft": "--draft" in args,
+                "open": True,
             }
             return CommandResult(args, 0, f"https://github.com/o/r/pull/{number}\n", "")
         if (kind, action) == ("pr", "comment"):

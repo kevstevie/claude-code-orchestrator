@@ -66,7 +66,9 @@ def test_bodies():
     assert "<!-- ccorch:task=t -->" in body
     assert "**Goal:** G" in body and "- [ ] works" in body and "`a`" in body
     pr = pr_body(task, "changed x", 5, dependency_prs=[2])
-    assert "Closes #5" in pr and "#2" in pr and "changed x" in pr
+    assert "Closes #5" in pr and "#2" in pr and "changed x" in pr and "also contains" in pr
+    stacked = pr_body(task, "changed x", 5, dependency_prs=[2], stacked_on="ccorch/a")
+    assert "targets `ccorch/a`" in stacked and "also contains" not in stacked
 
 
 @pytest.fixture
@@ -107,7 +109,10 @@ def test_orchestrator_opens_issue_and_pr_per_task(repo, remote):
     pr_a = gh.prs[a.pr_number]
     assert pr_a["head"] == "ccorch/a" and pr_a["base"] == "main" and pr_a["draft"]
     assert f"Closes #{a.issue_number}" in pr_a["body"]
-    assert f"#{a.pr_number}" in gh.prs[b.pr_number]["body"]
+    # b has one dependency with an open PR, so it is stacked on a's branch
+    pr_b = gh.prs[b.pr_number]
+    assert pr_b["base"] == "ccorch/a"
+    assert f"#{a.pr_number}" in pr_b["body"] and "targets `ccorch/a`" in pr_b["body"]
     assert b.pr_url.endswith(f"/pull/{b.pr_number}")
     # both branches really reached the remote
     branches = git(remote, "branch", "--format=%(refname:short)").split()
@@ -166,3 +171,42 @@ def test_reset_forces_a_fresh_agent_run(repo, remote, monkeypatch):
     assert main(["reset", "a"]) == 0
     assert build_publishing(repo, gh).run().ok
     assert len(fake.claude_calls) == 2 and len(gh.prs) == 1
+
+
+def build_plan_orchestrator(repo, gh, tasks):
+    config = config_from_dict({"github": {"enabled": True}, "review": {"enabled": False}})
+    return Orchestrator(
+        config=config,
+        plan=Plan.from_dict({"goal": "demo", "tasks": tasks}),
+        state=StateStore(state_path(repo, config)),
+        agent=ClaudeAgent(config.agent, gh),
+        worktrees=WorktreeManager(repo, config.git, gh),
+        github=GitHubClient(config.github, gh, cwd=repo),
+        log=lambda m: None,
+    )
+
+
+def test_pr_targets_the_base_branch_once_the_dependency_pr_is_closed(repo, remote):
+    gh = FakeGh(FakeClaude(SubprocessRunner()))
+    tasks = [
+        {"id": "a", "title": "A", "prompt": "do a"},
+        {"id": "b", "title": "B", "prompt": "do b", "depends_on": ["a"]},
+    ]
+    orch = build_plan_orchestrator(repo, gh, tasks)
+    assert orch.run(only=["a"]).ok
+    gh.prs[orch.state.get("a").pr_number]["open"] = False  # merged by a human
+    assert orch.run(only=["b"]).ok
+    assert gh.prs[orch.state.get("b").pr_number]["base"] == "main"
+
+
+def test_pr_with_several_dependencies_targets_the_base_branch(repo, remote):
+    gh = FakeGh(FakeClaude(SubprocessRunner()))
+    tasks = [
+        {"id": "a", "title": "A", "prompt": "do a"},
+        {"id": "b", "title": "B", "prompt": "do b"},
+        {"id": "c", "title": "C", "prompt": "do c", "depends_on": ["a", "b"]},
+    ]
+    orch = build_plan_orchestrator(repo, gh, tasks)
+    assert orch.run().ok
+    pr_c = gh.prs[orch.state.get("c").pr_number]
+    assert pr_c["base"] == "main" and "also contains" in pr_c["body"]

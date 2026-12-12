@@ -285,21 +285,34 @@ class Orchestrator:
         if state.pr_number is not None:
             return
         branch = self.worktrees.branch_for(task.id)
-        existing = self.github.find_open_pr(branch, self.config.git.base_branch)
+        existing = self.github.find_open_pr(branch)
         if existing:
             self.state.update(task.id, pr_number=existing.number, pr_url=existing.url)
             self.log(f"[{task.id}] reusing PR #{existing.number}")
             return
         dependency_prs = [n for d in task.depends_on if (n := self.state.get(d).pr_number) is not None]
+        base = self._pr_base(task)
+        stacked_on = base if base != self.config.git.base_branch else None
         pr = self.github.create_pr(
             branch=branch,
-            base=self.config.git.base_branch,
+            base=base,
             title=task.title,
-            body=pr_body(task, summary, state.issue_number, dependency_prs),
+            body=pr_body(task, summary, state.issue_number, dependency_prs, stacked_on),
             cwd=path,
         )
         self.state.update(task.id, pr_number=pr.number, pr_url=pr.url)
         self.log(f"[{task.id}] PR #{pr.number} {pr.url}")
+
+    def _pr_base(self, task: Task) -> str:
+        """Stack the PR on its dependency's branch when there is exactly one dependency whose PR
+        is still open, so the diff shows only this task's work. Otherwise target the base branch."""
+        base = self.config.git.base_branch
+        if len(task.depends_on) != 1:
+            return base
+        dependency_branch = self.worktrees.branch_for(task.depends_on[0])
+        if self.github.find_open_pr(dependency_branch, base) is None:
+            return base  # already merged (or never published): nothing to stack on
+        return dependency_branch
 
     def _add_cost(self, task_id: str, cost: float) -> None:
         self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)
