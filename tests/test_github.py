@@ -166,3 +166,19 @@ def test_reset_forces_a_fresh_agent_run(repo, remote, monkeypatch):
     assert main(["reset", "a"]) == 0
     assert build_publishing(repo, gh).run().ok
     assert len(fake.claude_calls) == 2 and len(gh.prs) == 1
+
+
+def test_rerun_restores_a_deleted_local_branch_from_the_remote(repo, remote):
+    fake = FakeClaude(SubprocessRunner())
+    gh = FakeGh(fake)
+    orch = build_publishing(repo, gh)
+    assert orch.run().ok
+    pushed = orch.state.get("a").commit
+    orch.worktrees.remove("a")
+    git(repo, "branch", "-D", "ccorch/a")
+    git(repo, "update-ref", "-d", "refs/ccorch/start/a")
+    orch.state.update("a", status=TaskStatus.FAILED)
+    assert orch.run().ok
+    assert len(fake.claude_calls) == 1  # the pushed work was reused, not redone
+    assert git(repo, "rev-parse", "ccorch/a").strip() == pushed
+    assert len(gh.prs) == 1

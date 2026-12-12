@@ -134,7 +134,14 @@ def test_branch_deleted_locally_is_restored_from_the_remote(manager, repo, tmp_p
     git(repo, "branch", "-D", "ccorch/t")
     git(repo, "update-ref", "-d", "refs/ccorch/start/t")
 
-    restored = manager.create("t")
+    # without restore_from_remote a deleted branch starts fresh, as before
+    fresh = manager.create("t")
+    assert manager.commits_ahead(fresh) == 0
+    manager.remove("t")
+    git(repo, "branch", "-D", "ccorch/t")
+    git(repo, "update-ref", "-d", "refs/ccorch/start/t")
+
+    restored = manager.create("t", restore_from_remote=True)
     assert manager.head(restored) == pushed
     assert (restored / "work.txt").read_text() == "pushed work\n"
     assert manager.commits_ahead(restored) == 1
@@ -149,5 +156,33 @@ def test_new_branch_when_the_remote_does_not_have_it(manager, repo, tmp_path):
     git(tmp_path, "init", "-q", "--bare", str(bare))
     git(repo, "remote", "add", "origin", str(bare))
     git(repo, "push", "-q", "origin", "main")
-    path = manager.create("fresh")
+    path = manager.create("fresh", restore_from_remote=True)
     assert manager.commits_ahead(path) == 0
+
+
+def test_restore_keeps_the_recorded_start_of_a_dependent_task(manager, repo, tmp_path):
+    bare = tmp_path / "remote.git"
+    git(tmp_path, "init", "-q", "--bare", str(bare))
+    git(repo, "remote", "add", "origin", str(bare))
+    git(repo, "push", "-q", "origin", "main")
+    dep = manager.create("dep")
+    commit_file(manager, dep, "dep.txt")
+    child = manager.create("child", merge_branches=["ccorch/dep"])
+    start = manager.start_commit("child")
+    commit_file(manager, child, "child.txt")
+    manager.push(child, "child")
+
+    manager.remove("child")
+    git(repo, "branch", "-D", "ccorch/child")
+    git(repo, "update-ref", "-d", "refs/ccorch/start/child")
+    restored = manager.create("child", restore_from_remote=True, start_commit=start)
+    assert manager.commits_ahead(restored) == 1
+    diff = manager.diff(restored)
+    assert "child.txt" in diff and "dep.txt" not in diff
+
+
+def test_unreachable_remote_is_an_error_not_a_fresh_start(manager, repo, tmp_path):
+    git(repo, "remote", "add", "origin", str(tmp_path / "missing.git"))
+    with pytest.raises(WorktreeError, match="could not fetch"):
+        manager.create("t", restore_from_remote=True)
+    assert not manager.path_for("t").exists()

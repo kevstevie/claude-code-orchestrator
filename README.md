@@ -13,7 +13,7 @@ ccorch plan "목표"      → plan.json  (읽기 전용 플래너가 작업을 �
 ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_parallel개 동시)
   작업마다:
     1. 워크트리 .ccorch/worktrees/<id>, 브랜치 ccorch/<id> 생성 (선행 작업 브랜치를 병합,
-       로컬에 없고 원격에만 있으면 원격 브랜치에서 복원)
+       이전 시도가 푸시한 브랜치가 로컬에 없으면 원격에서 복원)
     2. [github] 이슈 생성 (이미 있으면 재사용)
     3. 작업 에이전트 실행: claude -p (편집 권한)
     4. 변경 사항 커밋, [github] 푸시와 PR 생성 ("Closes #이슈")
@@ -88,7 +88,7 @@ depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시
 | `ccorch plan GOAL [-o plan.json] [--max-tasks N] [--force]` | 플래너로 계획 작성. 응답을 쓸 수 없으면 `.ccorch/planner-output.txt`에 원문 저장 |
 | `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도. `needs_human` 작업은 `--only`로 이름을 지정할 때만 다시 시도 |
 | `ccorch status` | 마지막 실행 상태 |
-| `ccorch reset ID ...` | 작업을 pending으로 되돌림 (성공한 작업도 다시 실행하게 할 때) |
+| `ccorch reset ID ...` | 작업을 pending으로 되돌리고 커밋 기록을 지움. 다음 실행은 원격 브랜치를 복원하지 않으므로, 완전히 새로 시작하려면 로컬과 원격의 `ccorch/<id>` 브랜치도 지웁니다 |
 
 종료 코드: 모든 작업 성공 0, 실패나 사람 확인 필요 1, 설정이나 계획 오류 2.
 

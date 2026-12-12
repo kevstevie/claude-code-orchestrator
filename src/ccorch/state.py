@@ -35,6 +35,7 @@ class TaskState:
     worktree: str | None = None
     session_id: str | None = None
     commit: str | None = None
+    start_commit: str | None = None  # where the task branch started (base + merged dependencies)
     cost_usd: float = 0.0
     attempts: int = 0
     error: str | None = None
