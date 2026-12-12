@@ -1,3 +1,182 @@
 # claude-code-orchestrator
 
-Claude Code용 오케스트레이션 하네스입니다. 진행 상황은 로드맵 이슈를 참고하세요.
+여러 개의 Claude Code 에이전트를 한 번에 돌리는 작은 오케스트레이션 하네스입니다.
+목표를 작업으로 나누고, 작업마다 별도 git 워크트리에서 헤드리스 `claude -p`를 실행하고,
+읽기 전용 리뷰어가 결과를 검토하게 한 뒤, 원하면 작업마다 GitHub 이슈와 PR을 만듭니다.
+
+파이썬 표준 라이브러리만 씁니다. 실제 코딩과 리뷰는 여러분의 `claude` CLI가 합니다.
+
+## 흐름
+
+```
+ccorch plan "목표"      → plan.json  (읽기 전용 플래너가 작업을 나눔, 사람이 검토)
+ccorch run plan.json    → 의존성 순서대로 작업 실행 (최대 max_parallel개 동시)
+  작업마다:
+    1. 워크트리 .ccorch/worktrees/<id>, 브랜치 ccorch/<id> 생성 (선행 작업 브랜치를 병합)
+    2. [github] 이슈 생성 (이미 있으면 재사용)
+    3. 작업 에이전트 실행: claude -p (편집 권한)
+    4. 변경 사항 커밋, [github] 푸시와 PR 생성 ("Closes #이슈")
+    5. 리뷰어 실행: claude -p (plan 모드, 읽기 도구만) → JSON 판정
+       변경 요청이면 작업 에이전트가 같은 세션을 이어서 수정 → 다시 리뷰
+       (max_fix_rounds까지, 그래도 승인되지 않으면 needs_human)
+ccorch status           → 작업별 상태, 비용, PR
+```
+
+상태는 `.ccorch/state.json`에 저장됩니다. 중단된 실행은 다시 `ccorch run`을 하면 이어서 진행합니다.
+이미 커밋까지 끝난 작업은 에이전트를 다시 부르지 않습니다.
+
+## 준비물
+
+- Python 3.11 이상, git
+- [Claude Code](https://docs.claude.com/en/docs/claude-code) CLI `claude`, 로그인된 상태
+- GitHub 연동을 켤 때만: 로그인된 [`gh`](https://cli.github.com/) CLI와 푸시할 수 있는 원격 저장소
+
+**API 키에 대해**: 이 저장소에는 API 키나 비밀 값이 없고, 하네스도 키를 읽지 않습니다.
+인증과 과금은 모두 여러분의 `claude` CLI가 처리합니다(`claude` 로그인 또는 `ANTHROPIC_API_KEY` 환경 변수 등,
+Claude Code가 지원하는 방식). GitHub 작업은 `gh auth login`으로 로그인한 계정으로 이루어집니다.
+
+## 설치
+
+```bash
+git clone https://github.com/kevstevie/claude-code-orchestrator.git
+cd claude-code-orchestrator
+python3 -m pip install -e .
+ccorch --help
+```
+
+## 빠른 시작
+
+작업할 저장소(깨끗한 작업 트리)에서 실행합니다.
+
+```bash
+ccorch init                         # orchestrator.toml 예시 작성
+ccorch plan "인사말 라이브러리와 CLI 추가"   # plan.json 작성, 내용을 꼭 검토하세요
+ccorch show plan.json               # 검증하고 실행 순서 출력
+ccorch run plan.json --dry-run      # 무엇을 실행할지만 확인
+ccorch run plan.json                # 실행
+ccorch status                       # 작업별 상태와 비용
+```
+
+계획은 직접 써도 됩니다. [`examples/plan.toml`](examples/plan.toml)을 참고하세요.
+
+```toml
+goal = "Add a tiny greeting library with a CLI"
+
+[[tasks]]
+id = "greet-lib"                 # 소문자, 숫자, 하이픈 (최대 48자)
+title = "Add greet() function"
+prompt = "Create greet.py ... Add tests in test_greet.py."
+acceptance = ["tests pass with pytest"]   # 선택: 리뷰어가 확인할 기준
+
+[[tasks]]
+id = "greet-cli"
+title = "Add a command-line wrapper"
+prompt = "Add cli.py ..."
+depends_on = ["greet-lib"]       # 선택: 이 작업의 브랜치 위에서 시작
+```
+
+각 작업의 `prompt`는 혼자서 이해할 수 있어야 합니다. 작업마다 다른 에이전트가 다른 워크트리에서 실행되기 때문입니다.
+
+## 명령
+
+| 명령 | 설명 |
+|---|---|
+| `ccorch init [--force]` | `orchestrator.toml` 예시 작성 |
+| `ccorch check-config` | 설정 검증 후 출력 |
+| `ccorch show PLAN` | 계획 검증, 실행 순서 출력 |
+| `ccorch plan GOAL [-o plan.json] [--max-tasks N] [--force]` | 플래너로 계획 작성. 응답을 쓸 수 없으면 `.ccorch/planner-output.txt`에 원문 저장 |
+| `ccorch run PLAN [--only ID ...] [--dry-run]` | 작업 실행. 실패하거나 건너뛴 작업은 다음 실행 때 다시 시도 |
+| `ccorch status` | 마지막 실행 상태 |
+| `ccorch reset ID ...` | 작업을 pending으로 되돌림 (성공한 작업도 다시 실행하게 할 때) |
+
+종료 코드: 모든 작업 성공 0, 실패나 사람 확인 필요 1, 설정이나 계획 오류 2.
+
+## 설정 (`orchestrator.toml`)
+
+`ccorch init`이 쓰는 파일과 같습니다. 모르는 키나 잘못된 값은 오류로 알려 줍니다.
+
+```toml
+max_parallel = 2          # 동시에 실행할 에이전트 수
+state_dir = ".ccorch"
+
+[agent]                   # 작업 에이전트
+command = ["claude"]
+# model = "sonnet"
+permission_mode = "acceptEdits"
+allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
+# max_budget_usd = 5.0    # 실행 한 번당 한도 (claude --max-budget-usd)
+timeout_seconds = 1800
+# extra_args = []         # claude에 그대로 넘길 인자 (작업 에이전트에만 적용)
+
+[git]
+base_branch = "main"
+branch_prefix = "ccorch/"
+worktree_dir = ".ccorch/worktrees"
+remote = "origin"
+
+[github]
+enabled = false           # true면 작업마다 이슈와 PR 생성
+# repo = "owner/name"     # 기본값: gh가 현재 폴더에서 추론
+labels = ["ccorch"]
+draft = true
+
+[review]
+enabled = true
+max_fix_rounds = 2        # 0이면 리뷰만 하고 수정은 사람에게
+allowed_tools = ["Read", "Glob", "Grep"]
+
+[planner]
+max_tasks = 8
+allowed_tools = ["Read", "Glob", "Grep"]
+```
+
+## 안전 장치
+
+- 작업 에이전트는 각자 워크트리 안에서만 실행됩니다. 기본 브랜치에는 직접 커밋하지 않고, 병합은 사람이 PR에서 합니다.
+- 리뷰어와 플래너는 `plan` 권한 모드로 실행되고, `Edit, Write, NotebookEdit, Bash`는 `--disallowedTools`로 막으며, `agent.extra_args`도 넘기지 않습니다.
+  리뷰어가 그래도 파일을 바꾸면 변경을 버리고 판정을 신뢰하지 않습니다(`needs_human`).
+- 리뷰 판정은 응답의 마지막 JSON 블록만 인정합니다. 판정을 읽을 수 없거나 리뷰 실행이 실패하면 승인으로 보지 않고 바로 `needs_human`이 됩니다.
+- 같은 상태 폴더로 두 실행이 겹치지 않도록 `.ccorch/run.lock`을 잡습니다.
+- 각 claude 실행에는 시간 제한이 있고, 시간이 지나면 프로세스 그룹 전체를 종료합니다. 비용 한도는 `agent.max_budget_usd`로 걸 수 있습니다.
+- `.ccorch/`는 `.git/info/exclude`에 추가되어 커밋되지 않습니다.
+
+## 비용
+
+모든 단계가 실제 Claude Code 실행이라 비용이 듭니다. 작업 하나당 최소 작업 실행 1회와 리뷰 1회이고,
+수정 라운드마다 수정 1회와 리뷰 1회가 더해집니다. `ccorch status`와 실행 요약에 누적 비용(`total_cost_usd`)이 나옵니다.
+처음에는 `max_parallel = 1`, 작은 계획, `max_budget_usd`로 시작하길 권합니다.
+
+## 알려진 한계
+
+- 선행 작업이 있는 작업의 PR은 선행 작업이 병합되기 전까지 선행 작업의 변경까지 함께 보여 줍니다.
+- 로컬 작업 브랜치를 지우면 원격 브랜치에서 다시 만들지 않고 새로 시작합니다.
+- 리뷰에서 승인된 PR도 draft로 남습니다. 준비 완료 표시와 병합은 사람이 합니다.
+- 플래너는 저장소 루트에서 실행됩니다. 도구 차단에 의존하며, 혹시 파일이 바뀌어도 하네스가 되돌리지는 않습니다.
+- 실제 `claude` CLI로 끝까지 돌리는 테스트는 CI에 없습니다. 테스트는 가짜 `claude`와 가짜 `gh`를 씁니다.
+
+## 구조
+
+```
+src/ccorch/
+  cli.py           명령줄 진입점
+  config.py        orchestrator.toml 로딩과 검증
+  tasks.py         계획(Plan/Task), 의존성 검증, 위상 정렬
+  planner.py       목표 → 계획 (읽기 전용 claude 실행)
+  orchestrator.py  DAG 스케줄링, 재시도, 이어서 실행
+  worktree.py      작업별 git 워크트리와 브랜치
+  agent.py         claude -p 호출과 JSON 결과 해석
+  review.py        읽기 전용 리뷰와 판정
+  github.py        gh CLI로 라벨, 이슈, PR, 코멘트
+  state.py         .ccorch/state.json, 실행 잠금
+  jsonextract.py   모델 응답에서 마지막 JSON 객체 추출
+  proc.py          서브프로세스 실행 (시간 제한, 프로세스 그룹 종료)
+```
+
+## 개발
+
+```bash
+python3 -m pip install -e ".[dev]"
+python3 -m pytest
+```
+
+이 저장소 자체도 이슈, 브랜치, PR, 리뷰를 거쳐 만들어졌습니다. 진행 기록은 로드맵 이슈 #1에 있습니다.
