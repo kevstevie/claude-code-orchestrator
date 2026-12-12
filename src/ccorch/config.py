@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import tomllib
 from dataclasses import dataclass, field, fields, is_dataclass
 from pathlib import Path
@@ -95,8 +96,10 @@ class Config:
     def __post_init__(self) -> None:
         if self.max_parallel < 1:
             raise ConfigError("max_parallel must be >= 1")
-        if self.max_total_cost_usd is not None and self.max_total_cost_usd <= 0:
-            raise ConfigError("max_total_cost_usd must be > 0 when set")
+        if self.max_total_cost_usd is not None and not (
+            math.isfinite(self.max_total_cost_usd) and self.max_total_cost_usd > 0
+        ):
+            raise ConfigError("max_total_cost_usd must be a positive number when set")
         if self.review.max_fix_rounds < 0:
             raise ConfigError("review.max_fix_rounds must be >= 0")
         if self.planner.max_tasks < 1:
