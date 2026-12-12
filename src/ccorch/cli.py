@@ -10,6 +10,7 @@ from typing import Sequence
 from . import __version__
 from .agent import ClaudeAgent
 from .config import DEFAULT_CONFIG_NAME, EXAMPLE_CONFIG, Config, ConfigError, load_config
+from .github import GitHubClient, GitHubError
 from .orchestrator import Orchestrator, state_path
 from .proc import CommandRunner, SubprocessRunner
 from .state import StateError, StateStore, TaskStatus
@@ -105,6 +106,7 @@ def build_orchestrator(
         state=StateStore(state_path(root, config)),
         agent=ClaudeAgent(config.agent, runner),
         worktrees=WorktreeManager(root, config.git, runner),
+        github=GitHubClient(config.github, runner, cwd=root) if config.github.enabled else None,
     )
 
 
@@ -165,7 +167,8 @@ def cmd_reset(args: argparse.Namespace) -> int:
         print(f"error: no state for task(s): {', '.join(unknown)}", file=sys.stderr)
         return 2
     for task_id in args.tasks:
-        store.update(task_id, status=TaskStatus.PENDING, error=None)
+        # forget the commit so the next run starts the agent again (committed work stays on the branch)
+        store.update(task_id, status=TaskStatus.PENDING, error=None, commit=None)
         print(f"{task_id}: pending")
     return 0
 
@@ -186,6 +189,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except StateError as exc:
         print(f"state error: {exc}", file=sys.stderr)
+        return 2
+    except GitHubError as exc:
+        print(f"github error: {exc}", file=sys.stderr)
         return 2
 
 

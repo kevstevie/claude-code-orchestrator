@@ -73,3 +73,65 @@ def default_behaviour(task_id, prompt, cwd, args):
 
     Path(cwd, f"{task_id}.txt").write_text(f"work for {task_id}\n")
     return f"implemented {task_id}"
+
+
+class FakeGh:
+    """Wraps another runner and simulates the `gh` CLI, numbering issues and PRs like GitHub."""
+
+    def __init__(self, inner):
+        self.inner = inner
+        self.next_number = 1
+        self.issues: dict[int, dict] = {}
+        self.prs: dict[int, dict] = {}
+        self.comments: list[tuple[int, str]] = []
+        self.labels: list[str] = []
+        self.fail_next: dict[tuple[str, str], str] = {}
+
+    def run(self, args, cwd=None, input=None, timeout=None, env=None):
+        args = tuple(str(a) for a in args)
+        if args[0] != "gh":
+            return self.inner.run(args, cwd=cwd, input=input, timeout=timeout, env=env)
+        kind, action = args[1], args[2]
+        if (kind, action) in self.fail_next:
+            return CommandResult(args, 1, "", self.fail_next.pop((kind, action)))
+        if (kind, action) == ("label", "list"):
+            return CommandResult(args, 0, json.dumps([{"name": n} for n in self.labels]), "")
+        if (kind, action) == ("issue", "list"):
+            items = [{"number": n, "url": f"https://github.com/o/r/issues/{n}", "body": i["body"]}
+                     for n, i in self.issues.items()]
+            return CommandResult(args, 0, json.dumps(items), "")
+        if (kind, action) == ("pr", "list"):
+            head = _opt(args, "--head")
+            items = [{"number": n, "url": f"https://github.com/o/r/pull/{n}"}
+                     for n, pr in self.prs.items() if pr["head"] == head]
+            return CommandResult(args, 0, json.dumps(items), "")
+        if (kind, action) == ("label", "create"):
+            self.labels.append(args[3])
+            return CommandResult(args, 0, "", "")
+        if (kind, action) == ("issue", "create"):
+            number = self._take()
+            self.issues[number] = {"title": _opt(args, "--title"), "body": input}
+            return CommandResult(args, 0, f"https://github.com/o/r/issues/{number}\n", "")
+        if (kind, action) == ("pr", "create"):
+            number = self._take()
+            self.prs[number] = {
+                "title": _opt(args, "--title"),
+                "head": _opt(args, "--head"),
+                "base": _opt(args, "--base"),
+                "body": input,
+                "draft": "--draft" in args,
+            }
+            return CommandResult(args, 0, f"https://github.com/o/r/pull/{number}\n", "")
+        if (kind, action) == ("pr", "comment"):
+            self.comments.append((int(args[3]), input))
+            return CommandResult(args, 0, "", "")
+        return CommandResult(args, 1, "", f"unsupported fake gh call: {args}")
+
+    def _take(self) -> int:
+        number = self.next_number
+        self.next_number += 1
+        return number
+
+
+def _opt(args, name):
+    return args[args.index(name) + 1]

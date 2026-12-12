@@ -9,7 +9,8 @@ from typing import Callable, Sequence
 
 from .agent import WORKER_SYSTEM_PROMPT, ClaudeAgent, task_prompt
 from .config import Config
-from .state import StateStore, TaskStatus, run_lock
+from .github import GitHubClient, issue_body, pr_body
+from .state import StateStore, TaskState, TaskStatus, run_lock
 from .tasks import Plan, Task
 from .worktree import WorktreeManager
 
@@ -41,6 +42,7 @@ class Orchestrator:
         state: StateStore,
         agent: ClaudeAgent,
         worktrees: WorktreeManager,
+        github: GitHubClient | None = None,
         log: Logger = print,
     ):
         self.config = config
@@ -48,6 +50,7 @@ class Orchestrator:
         self.state = state
         self.agent = agent
         self.worktrees = worktrees
+        self.github = github
         self.log = log
 
     # -- public API ---------------------------------------------------------
@@ -59,6 +62,8 @@ class Orchestrator:
     def _run(self, selected: set[str], explicit: bool) -> RunSummary:
         self.state.sync(self.plan.ids)
         self.worktrees.ensure_ignored(extra_dirs=[self.config.state_dir])
+        if self.github:
+            self.github.ensure_labels()
         self._reset_interrupted(selected, explicit)
 
         in_flight: dict[Future, str] = {}
@@ -165,6 +170,26 @@ class Orchestrator:
             worktree=str(path),
             attempts=previous.attempts + 1,
         )
+        if self.github and previous.issue_number is None:
+            issue = self.github.find_task_issue(task.id) or self.github.create_issue(
+                task.title, issue_body(task, self.plan.goal)
+            )
+            self.state.update(task.id, issue_number=issue.number)
+            self.log(f"[{task.id}] issue #{issue.number}")
+
+        if previous.commit and self.worktrees.commits_ahead(path) > 0:
+            # The agent already finished in an earlier attempt (publishing or review failed after
+            # it); don't pay for the work again. `ccorch reset` forces a fresh agent run.
+            self.log(f"[{task.id}] agent work already committed; resuming after it")
+            self.worktrees.discard_uncommitted(path)
+            summary = previous.summary or ""
+        else:
+            summary = self._run_agent(task, path, previous)
+        if self.github:
+            self._publish(task, path, summary)
+        self.state.update(task.id, status=TaskStatus.SUCCEEDED, error=None)
+
+    def _run_agent(self, task: Task, path: Path, previous: TaskState) -> str:
         prompt = task_prompt(task, self.plan.goal)
         if previous.attempts:
             # Uncommitted edits from a crashed or failed attempt are not trusted; committed work is kept.
@@ -190,7 +215,30 @@ class Orchestrator:
             raise TaskFailed("agent finished without changing any files")
         # the agent may also have committed by itself, so record HEAD rather than our own commit
         self.state.update(task.id, commit=self.worktrees.head(path))
-        self.state.update(task.id, status=TaskStatus.SUCCEEDED, error=None)
+        return result.text
+
+    def _publish(self, task: Task, path: Path, summary: str) -> None:
+        """Push the task branch and open its PR (once); later pushes update the same PR."""
+        self.worktrees.push(path, task.id)
+        state = self.state.get(task.id)
+        if state.pr_number is not None:
+            return
+        branch = self.worktrees.branch_for(task.id)
+        existing = self.github.find_open_pr(branch, self.config.git.base_branch)
+        if existing:
+            self.state.update(task.id, pr_number=existing.number, pr_url=existing.url)
+            self.log(f"[{task.id}] reusing PR #{existing.number}")
+            return
+        dependency_prs = [n for d in task.depends_on if (n := self.state.get(d).pr_number) is not None]
+        pr = self.github.create_pr(
+            branch=branch,
+            base=self.config.git.base_branch,
+            title=task.title,
+            body=pr_body(task, summary, state.issue_number, dependency_prs),
+            cwd=path,
+        )
+        self.state.update(task.id, pr_number=pr.number, pr_url=pr.url)
+        self.log(f"[{task.id}] PR #{pr.number} {pr.url}")
 
     def _add_cost(self, task_id: str, cost: float) -> None:
         self.state.update(task_id, cost_usd=self.state.get(task_id).cost_usd + cost)
