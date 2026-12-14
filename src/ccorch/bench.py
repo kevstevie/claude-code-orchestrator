@@ -176,6 +176,12 @@ def materialize(case: BenchCase, dest: Path, runner: CommandRunner, base_branch:
     git(runner, dest, "config", "user.name", "ccorch eval")
     git(runner, dest, "config", "user.email", "ccorch-eval@localhost")
     git(runner, dest, "config", "commit.gpgsign", "false")
+    # running the tests leaves bytecode that would otherwise be committed with the work; info/exclude
+    # is shared by every worktree and is not part of the case's files
+    exclude = dest / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8") as f:
+        f.write("__pycache__/\n*.pyc\n")
     # -f: files matched by the case's own .gitignore are part of the start too, so every condition
     # (worktrees are built from this commit) sees the same files
     git(runner, dest, "add", "-A", "-f")
