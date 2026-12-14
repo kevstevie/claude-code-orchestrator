@@ -127,6 +127,9 @@ class ClaudeAgent:
             args += ["--append-system-prompt", append_system_prompt]
         if resume:
             args += ["--resume", resume]
+        if cfg.isolated:
+            # applies to read-only runs too: user hooks and MCP servers can write into the checkout
+            args += ["--setting-sources", "project,local", "--strict-mcp-config"]
         if include_extra_args:
             args += list(cfg.extra_args)
         return args

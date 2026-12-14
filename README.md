@@ -152,6 +152,7 @@ allowed_tools = ["Read", "Edit", "Write", "Glob", "Grep", "Bash"]
 # max_budget_usd = 5.0    # 실행 한 번당 한도 (claude --max-budget-usd)
 timeout_seconds = 1800
 resume_sessions = true    # 수정 라운드에서 작업 세션을 이어 감. false면 매번 새 세션
+isolated = false          # true면 사용자 수준 설정·훅·MCP 서버를 읽지 않음 (리뷰어 포함, ccorch eval은 항상 true)
 # extra_args = []         # claude에 그대로 넘길 인자 (작업 에이전트에만 적용)
 
 [git]
