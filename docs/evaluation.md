@@ -32,6 +32,7 @@ ccorch eval report eval-results.jsonl --run-id <id>
 
 - **같은 정보:** 모든 조건이 같은 계획(목표, 작업, 의존, 수용 기준)을 받습니다. 케이스에 `visible_check`가 있으면 모든 조건의 프롬프트에 그 명령을 알려 줍니다. verify 조건은 그것을 강제 루프로 돌린다는 점만 다릅니다.
 - **같은 설정:** 모든 조건이 설정 파일의 같은 `[agent]`(모델, 권한, 도구)를 씁니다.
+- **같은 환경:** 시도 안의 모든 claude 실행(리뷰어 포함)은 `agent.isolated`로 돌아 사용자 수준 설정·훅·MCP 서버(`--setting-sources project,local --strict-mcp-config`)를 읽지 않습니다. 사용자 도구가 시도 저장소에 남긴 캐시 파일이 작업에 커밋되거나 "리뷰어가 파일을 바꿨다"로 잡히는 일을 막습니다. 시도 저장소의 `.git/info/exclude`는 `__pycache__/`와 `*.pyc`를 무시합니다.
 - **같은 예산:** `--trial-budget-usd`(필수)가 시도 하나 전체의 한도입니다. 하네스는 `max_total_cost_usd`로, 기준선은 단일 실행의 `--max-budget-usd`로 겁니다. 하네스의 한도는 단계 사이에 확인하므로 진행 중인 실행만큼 넘을 수 있고, 기준선의 한도는 Claude Code가 지킵니다.
 - **같은 시간:** 하네스는 실행마다 `agent.timeout_seconds`를, 기준선 한 세션은 그 값 × 작업 수를 받습니다.
 - **숨은 테스트:** 숨은 테스트는 채점하는 동안만 별도 임시 디렉터리에 있고 바로 지워집니다. 시도마다 다른 시도의 흔적이 없는 새 임시 디렉터리에서 돌고, 끝난 뒤에야 결과 디렉터리(`--results-dir`, 기본은 `--out` 파일 이름에서 확장자를 뺀 뒤 `-trials`, 예: `eval-results-trials/`)로 옮겨집니다.

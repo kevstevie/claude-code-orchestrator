@@ -324,3 +324,17 @@ def test_cli_eval_run_records_results(tmp_path, capsys, monkeypatch):
     row = json.loads((tmp_path / "out" / "r.jsonl").read_text())
     assert row["passed"] and row["run_id"] and Path(row["trial_dir"]) == tmp_path / "out" / "r-trials" / "calc" / "baseline" / "1"
     assert f"ccorch eval report out/r.jsonl --run-id {row['run_id']}" in capsys.readouterr().out
+
+
+def test_every_claude_run_in_a_trial_ignores_user_config(tmp_path):
+    # user-level hooks and MCP servers can write files into the trial repo, which reviews then reject
+    case = case_with_visible(tmp_path / "bench")
+    s, fake = settings(tmp_path, solver(), agent={"isolated": False})
+    for name in ("baseline", "harness+verify+review"):
+        run_trial(case, parse_condition(name), 1, s)
+    prompts = [call["prompt"] for call in fake.claude_calls]
+    assert any(p.startswith("You are reviewing") for p in prompts) and len(prompts) >= 3
+    for call in fake.claude_calls:
+        args = call["args"]
+        assert args[args.index("--setting-sources") + 1] == "project,local"
+        assert "--strict-mcp-config" in args

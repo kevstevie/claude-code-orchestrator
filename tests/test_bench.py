@@ -190,3 +190,12 @@ def test_a_visible_check_that_cannot_start_is_flagged(tmp_path):
     extra = 'visible_check = ["no-such-command-xyz"]\n'
     report = check_case(load_case(make_case(tmp_path / "bench", extra=extra)), tmp_path / "w", SubprocessRunner())
     assert any(p.startswith("the visible check could not start") for p in report.problems)
+
+
+def test_python_bytecode_is_ignored_in_the_trial_repo(tmp_path):
+    dest = tmp_path / "trial"
+    materialize(load_case(make_case(tmp_path / "bench")), dest, SubprocessRunner())
+    (dest / "__pycache__").mkdir()
+    (dest / "__pycache__" / "calc.cpython-314.pyc").write_bytes(b"\0")
+    (dest / "calc.pyc").write_bytes(b"\0")
+    assert git(dest, "status", "--porcelain", "--untracked-files=all") == ""

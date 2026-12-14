@@ -105,3 +105,12 @@ def test_fix_prompt_restates_the_task_without_a_session():
     task = Task(id="t", title="T", prompt="build the thing")
     assert "build the thing" not in fix_prompt(task, ["x"])
     assert "build the thing" in fix_prompt(task, ["x"], include_task=True)
+
+
+def test_isolated_runs_ignore_user_config_even_without_extra_args():
+    agent = ClaudeAgent(AgentConfig(isolated=True, extra_args=["--verbose"]), FakeRunner())
+    for args in (agent.build_args(), agent.build_args(include_extra_args=False)):
+        assert args[args.index("--setting-sources") + 1] == "project,local"
+        assert "--strict-mcp-config" in args
+    default = ClaudeAgent(AgentConfig(), FakeRunner()).build_args()
+    assert "--setting-sources" not in default and "--strict-mcp-config" not in default

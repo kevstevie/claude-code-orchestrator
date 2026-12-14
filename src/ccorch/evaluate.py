@@ -263,7 +263,7 @@ def _trial_config(case: BenchCase, condition: Condition, settings: EvalSettings)
         config,
         state_dir=".ccorch",
         max_total_cost_usd=budget,
-        agent=replace(config.agent, resume_sessions=condition.resume, max_budget_usd=per_run),
+        agent=replace(config.agent, resume_sessions=condition.resume, max_budget_usd=per_run, isolated=True),
         git=replace(config.git, base_branch="main", worktree_dir=".ccorch/worktrees"),
         github=replace(config.github, enabled=False),
         review=replace(config.review, enabled=condition.review),
@@ -328,7 +328,7 @@ def _run_baseline(case, repo: Path, scratch: Path, settings: EvalSettings, resul
     tasks = max(1, len(case.plan.tasks))
     # one session does the work of every task, so it gets every task's time; the budget is the trial's
     agent_config = replace(config.agent, max_budget_usd=settings.trial_budget_usd,
-                           timeout_seconds=config.agent.timeout_seconds * tasks)
+                           timeout_seconds=config.agent.timeout_seconds * tasks, isolated=True)
     agent = ClaudeAgent(agent_config, settings.runner, recorder=RunRecorder(scratch / "logs"))
     run = agent.run(
         baseline_prompt(case),
